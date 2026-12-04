@@ -61,6 +61,16 @@ class ExportSelectionDialog(QDialog):
         format_row.addStretch(1)
         layout.addLayout(format_row)
 
+        content_row = QHBoxLayout()
+        content_row.addWidget(QLabel("Bead columns:"))
+        self.beads_content_combo = QComboBox()
+        self.beads_content_combo.addItem("Ready", "ready")
+        self.beads_content_combo.addItem("Comprehensive", "comprehensive")
+        self.beads_content_combo.setCurrentIndex(0)
+        content_row.addWidget(self.beads_content_combo)
+        content_row.addStretch(1)
+        layout.addLayout(content_row)
+
         button_row = QHBoxLayout()
         button_row.addStretch(1)
         cancel_btn = QPushButton("Cancel")
@@ -75,7 +85,9 @@ class ExportSelectionDialog(QDialog):
         self._sync_beads_format_state()
 
     def _sync_beads_format_state(self):
-        self.beads_format_combo.setEnabled(self.export_beads_checkbox.isChecked())
+        enabled = self.export_beads_checkbox.isChecked()
+        self.beads_format_combo.setEnabled(enabled)
+        self.beads_content_combo.setEnabled(enabled)
 
     def get_selected_tiff_files(self) -> list[FileItem]:
         selected: list[FileItem] = []
@@ -91,4 +103,10 @@ class ExportSelectionDialog(QDialog):
         value: Optional[str] = self.beads_format_combo.currentData()
         if value not in ("csv", "xlsx"):
             return "csv"
+        return value
+
+    def get_beads_content(self) -> str:
+        value: Optional[str] = self.beads_content_combo.currentData()
+        if value not in ("ready", "comprehensive"):
+            return "ready"
         return value

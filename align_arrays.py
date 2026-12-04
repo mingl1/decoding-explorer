@@ -36,6 +36,171 @@ def load_image_from_path(path, shape, max_size=None):
     return np.array(img)
 
 
+def _copy_transform(transform):
+    if isinstance(transform, np.ndarray):
+        return np.array(transform, copy=True)
+    return transform
+
+
+def store_aligned_result(file_item, aligned, transform=None):
+    if transform is not None and getattr(aligned, "ndim", 0) == 3:
+        ref_channel = int(file_item.metadata.reference_channel)
+        if ref_channel < 0 or ref_channel >= aligned.shape[0]:
+            ref_channel = 0
+        file_item.working_image = np.array(aligned[ref_channel], copy=True)
+        file_item.alignment_transform = _copy_transform(transform)
+        return
+    if transform is not None:
+        file_item.working_image = np.array(aligned, copy=True)
+        file_item.alignment_transform = _copy_transform(transform)
+        return
+    file_item.working_image = aligned
+
+
+def retain_multichannel_alignment(file_item, full_image, transf_matrix):
+    num_channels, height, width = full_image.shape
+    ref_channel = int(file_item.metadata.reference_channel)
+    if ref_channel < 0 or ref_channel >= num_channels:
+        ref_channel = 0
+    aligned_reference = cv2.warpAffine(
+        full_image[ref_channel], transf_matrix, (width, height)
+    )
+    store_aligned_result(file_item, aligned_reference, transf_matrix)
+
+
+def _snapshot_tiles(results):
+    tiles = []
+    for transforms, ymin, xmin, radius, x, y, _best_ncc in results:
+        matrix = transforms[0]
+        if isinstance(matrix, np.ndarray):
+            matrix = np.array(matrix, copy=True)
+        tiles.append(
+            {
+                "matrix": matrix,
+                "itk": transforms[1],
+                "ymin": ymin,
+                "xmin": xmin,
+                "radius": radius,
+                "x": x,
+                "y": y,
+            }
+        )
+    return tiles
+
+
+def tile_alignment_spec(
+    results,
+    canvas_size: int,
+    overlap: int,
+    num_tiles: int,
+    map_shape,
+    reference_shape,
+):
+    return {
+        "canvas_size": int(canvas_size),
+        "overlap": int(overlap),
+        "num_tiles": int(num_tiles),
+        "map_shape": tuple(int(v) for v in map_shape),
+        "reference_shape": tuple(int(v) for v in reference_shape),
+        "tiles": _snapshot_tiles(results),
+    }
+
+
+def _warp_registered_tile(source, target, transf, itk_transf):
+    if transf is not None:
+        if isinstance(transf, np.ndarray):
+            registered = cv2.warpAffine(
+                source, transf, (target.shape[1], target.shape[0])
+            )
+        else:
+            registered, _ = aa.apply_transform(transf, source, target)
+    else:
+        registered = source
+    if itk_transf is not None:
+        registered = sitk.GetArrayFromImage(
+            sitk.Resample(
+                sitk.GetImageFromArray(registered),
+                sitk.GetImageFromArray(target),
+                itk_transf,
+                sitk.sitkLinear,
+                0.0,
+                sitk.sitkUInt16,
+            )
+        )
+    return registered
+
+
+def _apply_tile_alignment(plane, spec):
+    canvas = int(spec["canvas_size"])
+    moving_map = TileMap(
+        "moving",
+        np.zeros(spec["map_shape"], dtype=np.float32),
+        int(spec["overlap"]),
+        int(spec["num_tiles"]),
+    )
+    reference = np.zeros(spec["reference_shape"], dtype=np.float32)
+    dest = Image.fromarray(np.zeros((canvas, canvas), dtype="float"))
+    for tile in spec["tiles"]:
+        source = moving_map.get_tile_by_center(plane, tile["x"], tile["y"])
+        target = moving_map.get_tile_by_center(reference, tile["x"], tile["y"]).astype(
+            float
+        )
+        registered = _warp_registered_tile(
+            source, target, tile["matrix"], tile["itk"]
+        )
+        ymin = tile["ymin"]
+        xmin = tile["xmin"]
+        radius = tile["radius"]
+        corresponding_tile = registered[
+            ymin : ymin + radius * 2, xmin : xmin + radius * 2
+        ]
+        dest.paste(
+            Image.fromarray(pystackreg.util.to_uint16(corresponding_tile)),
+            (int(tile["x"] - radius), int(tile["y"] - radius)),
+        )
+    return np.array(dest).astype("uint16")
+
+
+def _load_disk_plane(file_item, layer_idx: int):
+    from viewmodel.file_io import load_image
+
+    mapped = load_image(file_item)
+    try:
+        if getattr(mapped, "ndim", 0) == 2:
+            plane = mapped[:, :]
+        else:
+            plane = mapped[int(layer_idx)]
+        return np.array(plane, copy=True)
+    finally:
+        del mapped
+
+
+def read_aligned_plane(file_item, layer_idx: int, max_size: int) -> np.ndarray:
+    max_size = int(max_size)
+    layer_idx = int(layer_idx)
+    working = getattr(file_item, "working_image", None)
+    ref_channel = int(file_item.metadata.reference_channel)
+    if (
+        working is not None
+        and getattr(working, "ndim", 0) == 2
+        and layer_idx == ref_channel
+    ):
+        return np.array(working[:max_size, :max_size], copy=True)
+
+    plane = _load_disk_plane(file_item, layer_idx)
+    transform = getattr(file_item, "alignment_transform", None)
+    if isinstance(transform, np.ndarray):
+        height, width = plane.shape[:2]
+        warped = cv2.warpAffine(plane, transform, (width, height))
+        return np.array(warped[:max_size, :max_size], copy=True)
+    if isinstance(transform, dict):
+        map_shape = transform["map_shape"]
+        source = plane[: int(map_shape[0]), : int(map_shape[1])]
+        aligned = _apply_tile_alignment(source, transform)
+        return np.array(aligned[:max_size, :max_size], copy=True)
+    return np.array(plane[:max_size, :max_size], copy=True)
+
+
 # !TODO: need to add preview after aligning arrays
 class Register(QThread):
     image_ready = pyqtSignal(bool)
@@ -275,6 +440,7 @@ class Register(QThread):
         # move the other layers
         total = 0
         aligned_tifs = []
+        self.tile_alignments = []
         for i, bf in enumerate(alignment_layers):
             if self._handle_cancel():
                 return
@@ -303,28 +469,9 @@ class Register(QThread):
                     total += 1
                     transf = transforms[0]
                     itk_transf = transforms[1]
-
-                    if transf is not None:
-                        if isinstance(transf, np.ndarray):
-                            registered = cv2.warpAffine(
-                                source, transf, (target.shape[1], target.shape[0])
-                            )
-                        else:
-                            registered, _ = aa.apply_transform(transf, source, target)
-                    else:
-                        registered = source
-                    # Apply additional ITK transformation if available
-                    if itk_transf is not None:
-                        registered = sitk.GetArrayFromImage(
-                            sitk.Resample(
-                                sitk.GetImageFromArray(registered),
-                                sitk.GetImageFromArray(target),
-                                itk_transf,
-                                sitk.sitkLinear,
-                                0.0,
-                                sitk.sitkUInt16,
-                            )
-                        )
+                    registered = _warp_registered_tile(
+                        source, target, transf, itk_transf
+                    )
 
                     corresponding_tile = registered[
                         ymin : ymin + radius * 2, xmin : xmin + radius * 2
@@ -341,6 +488,16 @@ class Register(QThread):
             new_aligned_arrays = [x.astype("uint16") for x in aligned_channels]
             new_aligned_arrays = np.stack(new_aligned_arrays)
             aligned_tifs.append(new_aligned_arrays)
+            self.tile_alignments.append(
+                tile_alignment_spec(
+                    aligned_outputs[i],
+                    canvas_size=int(m),
+                    overlap=int(self.overlap),
+                    num_tiles=int(self.num_tiles),
+                    map_shape=moving_maps[i].image.shape,
+                    reference_shape=np.shape(reference_bf),
+                )
+            )
         # insert reference_bf
 
         self.alignment_complete.emit(aligned_tifs)

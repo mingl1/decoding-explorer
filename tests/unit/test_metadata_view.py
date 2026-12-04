@@ -192,10 +192,17 @@ class TestMetadataView:
 
         assert view.generate_beads_btn.isVisible()
         assert view.export_btn.isVisible()
+        assert view.upload_protein_key_btn.text() == "Upload Protein Key (optional)"
+        assert (
+            view.protein_key_files_label.text()
+            == "Not required to generate beads. Used only for protein counts."
+        )
+        assert view.upload_protein_key_btn.isVisible()
 
         view._toggle_section("bead_generation")
         assert not view.generate_beads_btn.isVisible()
         assert view.export_btn.isVisible()
+        assert view.upload_protein_key_btn.isVisible()
 
     def test_statistics_section_toggle_hides_content(self, qapp):
         """Clicking on Statistics section title should hide its content widgets."""
@@ -209,10 +216,12 @@ class TestMetadataView:
         assert view.statistics_tabs.isVisible()
         assert view.export_btn.isVisible()
         assert view.total_beads_label.isVisible()
+        assert view.upload_protein_key_btn.isVisible()
 
         view._toggle_section("statistics")
         assert not view.statistics_tabs.isVisible()
         assert not view.export_btn.isVisible()
+        assert not view.upload_protein_key_btn.isVisible()
 
     def test_all_sections_can_be_toggled_independently(self, qapp):
         """Each section should be toggleable independently of others."""

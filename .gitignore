@@ -10,3 +10,4 @@ dist/
 *.log
 test_outputs/
 build/
+runs/

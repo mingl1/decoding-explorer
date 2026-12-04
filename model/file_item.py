@@ -31,6 +31,7 @@ class FileItem:
     metadata: MetaData = field(default_factory=MetaData)
     status: FileStatus = FileStatus.RAW
     working_image: Optional[NDArray] = None
+    alignment_transform: Optional[NDArray | dict] = None
     shape: tuple = ()
     original_shape: tuple = ()
     dtype: str = ""

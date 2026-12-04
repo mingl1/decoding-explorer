@@ -248,9 +248,12 @@ class DecodingWorkflowPanel(QWidget):
         self.area_multiplier_input = QLineEdit("1.8")
         self.area_multiplier_input.setAlignment(Qt.AlignmentFlag.AlignLeft)
 
-        self.upload_protein_key_btn = QPushButton("Upload Protein/Gene Key Files")
+        self.upload_protein_key_btn = QPushButton("Upload Protein Key (optional)")
         self.upload_protein_key_btn.clicked.connect(self.upload_protein_key_files)
-        self.protein_key_files_label = QLabel("No files uploaded.")
+        self.protein_key_files_label = QLabel(
+            "Not required to generate beads. Used only for protein counts."
+        )
+        self.protein_key_files_label.setWordWrap(True)
         self.generate_beads_btn = QPushButton("Generate Beads")
         self.generate_beads_btn.clicked.connect(self.generate_beads_sig.emit)
         self.reset_ensemble_btn = QPushButton("Min Invalid")
@@ -426,8 +429,6 @@ class DecodingWorkflowPanel(QWidget):
         self.form_layout.addRow(self.use_stardist_bead_centers_checkbox)
         self.form_layout.addRow(self.area_multiplier_label, self.area_multiplier_input)
 
-        self.form_layout.addRow(self.upload_protein_key_btn)
-        self.form_layout.addRow(self.protein_key_files_label)
         self.form_layout.addRow(self.generate_beads_btn)
         self._section_widgets["bead_generation"] = [
             self.use_stardist_checkbox,
@@ -440,8 +441,6 @@ class DecodingWorkflowPanel(QWidget):
             self.use_stardist_bead_centers_checkbox,
             self.area_multiplier_label,
             self.area_multiplier_input,
-            self.upload_protein_key_btn,
-            self.protein_key_files_label,
             self.generate_beads_btn,
         ]
 
@@ -469,6 +468,8 @@ class DecodingWorkflowPanel(QWidget):
         quick_actions_layout.addWidget(self.lower_invalid_btn)
         quick_actions_layout.addWidget(self.reset_ensemble_btn)
         quick_actions_layout.addWidget(self.lower_filter_btn)
+        summary_layout.addWidget(self.upload_protein_key_btn)
+        summary_layout.addWidget(self.protein_key_files_label)
         summary_layout.addLayout(quick_actions_layout)
         summary_layout.addWidget(self.total_beads_label)
         summary_layout.addWidget(self.mean_rows_label)
@@ -487,6 +488,8 @@ class DecodingWorkflowPanel(QWidget):
         self.form_layout.addRow(self.statistics_tabs)
         self._section_widgets["statistics"] = [
             self.statistics_tabs,
+            self.upload_protein_key_btn,
+            self.protein_key_files_label,
             self.export_btn,
         ]
         self._section_separators["metadata"] = metadata_sep

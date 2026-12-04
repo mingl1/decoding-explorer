@@ -262,7 +262,9 @@ class MainWindow(QMainWindow):
 
         total_beads = len(beads)
 
-        merge_columns = [col for col in beads.columns if col.startswith("cy")]
+        merge_columns = [
+            col for col in beads.columns if image_processing.is_cycle_color_column(col)
+        ]
 
         beads_for_merge = beads.copy()
         for col in merge_columns:
@@ -623,6 +625,10 @@ class MainWindow(QMainWindow):
                 self.show_error("No beads available. Generate or upload beads first.")
                 return
             beads_format = dialog.get_beads_format()
+            beads_content = dialog.get_beads_content()
+            if beads_content not in ("ready", "comprehensive"):
+                beads_content = "ready"
+            beads = image_processing.build_bead_export_frame(beads, beads_content)
 
         if len(selected_tiff_files) > 0:
             self.vm.export_files(folder, selected_tiff_files)
@@ -1027,22 +1033,14 @@ class MainWindow(QMainWindow):
                 else load_image(my_f)
             )
 
-            # Apply the transformation to all channels
             if len(full_image.shape) == 2:
                 # Single channel image
                 h, w = full_image.shape
                 my_f.working_image = cv2.warpAffine(full_image, transf_matrix, (w, h))
             else:
-                # Multi-channel image - apply transformation to all channels
-                num_channels, h, w = full_image.shape
-                transformed_full = np.zeros_like(full_image)
+                from align_arrays import retain_multichannel_alignment
 
-                for ch in range(num_channels):
-                    transformed_full[ch] = cv2.warpAffine(
-                        full_image[ch], transf_matrix, (w, h)
-                    )
-
-                my_f.working_image = transformed_full
+                retain_multichannel_alignment(my_f, full_image, transf_matrix)
 
             my_f.status = FileStatus.MANUALLY_ALIGNED
             my_f.metadata.prefix = FileStatus.MANUALLY_ALIGNED.name.lower()

@@ -424,7 +424,9 @@ def bead_generation_task(
         if len(ref_img.shape) == 2:
             ref_bf = ref_img
         elif len(ref_img.shape) == 3:
-            ref_bf = np.array(ref_img)
+            ref_bf = np.array(
+                ref_img[ref_bf_channel, :ref_max_size, :ref_max_size], copy=True
+            )
     else:
         ref_img = load_image(files[ref_file.path])
         if len(ref_img.shape) == 3:
@@ -454,8 +456,11 @@ def bead_generation_task(
         my_f = files.get(f.path)
         if not my_f:
             continue
-        img = load_and_constrain_image(my_f, int(f.metadata.max_size))
-        tifs.append((img, f))
+        if use_stardist:
+            tifs.append(my_f)
+        else:
+            img = load_and_constrain_image(my_f, int(f.metadata.max_size))
+            tifs.append((img, f))
 
     if stop.is_set():
         return None
@@ -463,20 +468,8 @@ def bead_generation_task(
     # Phase 3: set workload for stardist ETA
     if use_stardist:
         total_channels = 0
-        for img, file_item in tifs:
-            metadata = getattr(file_item, "metadata", None)
-            reference_channel = int(
-                getattr(metadata, "reference_channel", 0) if metadata else 0
-            )
-            flors_layers = getattr(metadata, "flors_layers", None)
-            if flors_layers is not None:
-                channel_count = len(flors_layers)
-            else:
-                channel_dim = int(img.shape[0]) if getattr(img, "ndim", 0) == 3 else 1
-                channel_count = sum(
-                    1 for j in range(channel_dim) if j > reference_channel
-                )
-            total_channels += max(int(channel_count), 0)
+        for file_item in tifs:
+            total_channels += image_processing.fluorescence_layer_count(file_item)
         estimator.set_workload(
             total_channels=total_channels, max_size_pixels=ref_max_size
         )

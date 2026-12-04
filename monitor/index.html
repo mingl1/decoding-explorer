@@ -1,0 +1,950 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Runs</title>
+<style>
+  :root {
+    --bg: #f3efe6;
+    --ink: #1c1915;
+    --muted: #6e675c;
+    --faint: #a39b8e;
+    --line: #d8d1c4;
+    --plot: #faf7f2;
+    --accent: #8c3a2a;
+    --good: #1f4d45;
+    --bad: #8c3a2a;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--ink); }
+  body {
+    font-family: Palatino, "Palatino Linotype", "Iowan Old Style", Georgia, serif;
+    font-size: 17px;
+    line-height: 1.45;
+    min-height: 100vh;
+  }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 36px 32px 80px; }
+  header { display: flex; justify-content: space-between; align-items: flex-end; gap: 24px; margin-bottom: 8px; }
+  h1 { font-weight: 500; font-size: 2rem; letter-spacing: -0.03em; margin: 0; }
+  .lede { margin: 6px 0 0; color: var(--muted); font-size: 0.95rem; }
+  nav { display: flex; gap: 8px; align-items: center; }
+  button, .link {
+    font-family: inherit;
+    font-size: 0.92rem;
+    background: transparent;
+    color: var(--muted);
+    border: 1px solid transparent;
+    border-radius: 999px;
+    padding: 4px 12px;
+    cursor: pointer;
+    text-decoration: none;
+  }
+  button[aria-pressed="true"] { color: var(--ink); border-color: var(--ink); }
+  button:hover, .link:hover { color: var(--ink); }
+  .chart-head { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; margin-top: 28px; }
+  label { color: var(--muted); font-size: 0.92rem; }
+  select {
+    font-family: inherit;
+    font-size: 0.95rem;
+    background: transparent;
+    color: var(--ink);
+    border: none;
+    border-bottom: 1px solid var(--line);
+    padding: 2px 4px;
+    margin-left: 6px;
+  }
+  #delta { margin: 0; color: var(--ink); }
+  #legend { display: flex; flex-wrap: wrap; gap: 14px; margin: 14px 0 6px; min-height: 1.4em; }
+  .series {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: none;
+    border: none;
+    border-radius: 0;
+    padding: 0;
+    color: var(--muted);
+    font-size: 0.92rem;
+  }
+  .series.off { opacity: 0.35; }
+  .swatch { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+  .plot-frame { position: relative; margin-top: 4px; }
+  svg { width: 100%; height: 360px; display: block; background: var(--plot); touch-action: none; }
+  svg text { font-family: "SF Mono", ui-monospace, Menlo, Consolas, monospace; fill: var(--muted); }
+  .hint { margin: 8px 0 0; color: var(--faint); font-size: 0.8rem; }
+  #tip {
+    position: fixed;
+    z-index: 5;
+    pointer-events: none;
+    background: var(--ink);
+    color: #f6f1e8;
+    padding: 8px 10px;
+    min-width: 180px;
+    max-width: 320px;
+    font-size: 0.82rem;
+  }
+  #tip[hidden] { display: none; }
+  #tip strong { font-weight: 500; }
+  #tip .row { display: flex; justify-content: space-between; gap: 16px; font-family: "SF Mono", ui-monospace, Menlo, Consolas, monospace; font-size: 0.75rem; }
+  table { width: 100%; border-collapse: collapse; margin-top: 28px; font-size: 0.95rem; }
+  th { text-align: left; font-weight: 500; color: var(--muted); font-size: 0.78rem; letter-spacing: 0.04em; text-transform: uppercase; border-bottom: 1px solid var(--line); padding: 6px 8px; }
+  td { border-bottom: 1px solid var(--line); padding: 9px 8px; vertical-align: baseline; }
+  tr.run { cursor: pointer; }
+  tr.run.selected td { background: #efe8db; }
+  tr.run:hover td { background: #efe8db; }
+  .num { font-family: "SF Mono", ui-monospace, Menlo, Consolas, monospace; font-size: 0.84em; font-variant-numeric: tabular-nums; }
+  .up { color: var(--good); }
+  .down { color: var(--bad); }
+  #detail { margin-top: 22px; }
+  #detail h2 { font-weight: 500; font-size: 1.25rem; margin: 0 0 4px; }
+  .meta { color: var(--muted); margin: 0 0 16px; }
+  .disclosure { border-top: 1px solid var(--line); }
+  .disclosure summary { cursor: pointer; padding: 12px 0; color: var(--ink); }
+  .disclosure summary:hover { color: var(--accent); }
+  .disclosure .body { padding: 0 0 16px; }
+  .mini { height: 220px; }
+  .thumbs { display: flex; flex-wrap: wrap; gap: 10px; }
+  .thumbs img { width: 140px; height: auto; border: 1px solid var(--line); cursor: zoom-in; image-rendering: pixelated; }
+  .thumbs img.open { width: min(100%, 640px); cursor: zoom-out; }
+  .empty { margin-top: 48px; max-width: 46rem; }
+  .empty code { font-family: "SF Mono", ui-monospace, Menlo, Consolas, monospace; font-size: 0.84em; }
+  .warn { color: var(--accent); font-size: 0.88rem; }
+  @media (max-width: 720px) {
+    .wrap { padding: 24px 16px 48px; }
+    header { flex-direction: column; align-items: flex-start; }
+    svg { height: 280px; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Runs</h1>
+      <p class="lede" id="lede">Looking for traces…</p>
+    </div>
+    <nav>
+      <button type="button" id="kind-labeling" aria-pressed="true">Labeling</button>
+      <button type="button" id="kind-process" aria-pressed="false">Processing</button>
+      <button type="button" class="link" id="reload">Reload</button>
+    </nav>
+  </header>
+  <div id="empty" class="empty" hidden></div>
+  <section id="board" hidden>
+    <div class="chart-head">
+      <label>Metric
+        <select id="metric"></select>
+      </label>
+      <p id="delta"></p>
+    </div>
+    <div id="legend"></div>
+    <div class="plot-frame">
+      <svg id="chart" role="img" aria-label="Run metric over time"></svg>
+      <div id="tip" hidden></div>
+    </div>
+    <p class="hint">Scroll to zoom, drag to pan, double-click to reset. Click a point or a row to open that run.</p>
+    <p id="skipped" class="warn" hidden></p>
+    <table>
+      <thead id="head"></thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <section id="detail" hidden></section>
+  </section>
+</div>
+<script>
+const PALETTE = ["#8c3a2a", "#1f4d45", "#3d4c7a", "#8a6a2f", "#6b3f55", "#2f5d3a"];
+const METRICS = {
+  labeling: [
+    { id: "valid_pct", label: "Valid %", unit: "%", better: "up" },
+    { id: "invalid_pct", label: "Invalid %", unit: "%", better: "down" },
+    { id: "filtered_pct", label: "Filtered %", unit: "%", better: "down" },
+    { id: "elapsed_s", label: "Time", unit: "s", better: "down" },
+  ],
+  process: [
+    { id: "total_duration_s", label: "Total time", unit: "s", better: "down" },
+  ],
+};
+
+const S = {
+  demo: new URLSearchParams(location.search).get("demo") === "1",
+  payload: null,
+  kind: "labeling",
+  metric: "valid_pct",
+  hidden: new Set(),
+  view: null,
+  hover: null,
+  selected: null,
+  detail: null,
+  drag: null,
+};
+
+const chart = document.getElementById("chart");
+const tip = document.getElementById("tip");
+
+function demoQuery() { return S.demo ? "demo=1&" : ""; }
+
+function fingerprint(payload) {
+  if (!payload) return "";
+  return JSON.stringify({
+    demo: payload.demo,
+    skipped: payload.skipped || [],
+    runs: (payload.runs || []).map(run => [run.id, run.started_at, run.total_duration_s, run.git_commit, run.counts && run.counts.beads, (run.methods || []).map(m => [m.name, m.valid_pct, m.elapsed_s])]),
+  });
+}
+
+async function loadIndex() {
+  const resp = await fetch("/api/runs?" + (S.demo ? "demo=1" : ""));
+  const next = await resp.json();
+  const same = fingerprint(S.payload) === fingerprint(next);
+  S.payload = next;
+  if (!visibleRuns().length) {
+    const kinds = new Set(next.runs.map(run => run.kind));
+    if (kinds.has("labeling")) S.kind = "labeling";
+    else if (kinds.has("process")) S.kind = "process";
+  }
+  if (!METRICS[S.kind].some(metric => metric.id === S.metric)) S.metric = METRICS[S.kind][0].id;
+  if (same) return;
+  render();
+}
+
+function visibleRuns() {
+  return S.payload.runs.filter(r => r.kind === S.kind);
+}
+
+function metricDef() {
+  return METRICS[S.kind].find(m => m.id === S.metric) || METRICS[S.kind][0];
+}
+
+function seriesFor(runs) {
+  const metric = metricDef();
+  if (S.kind === "process") {
+    return [{
+      name: "Total time",
+      color: PALETTE[0],
+      points: runs.map((run, i) => ({
+        x: i, y: run.total_duration_s, run, title: run.name,
+      })),
+    }];
+  }
+  const names = [];
+  for (const run of runs) {
+    for (const method of run.methods || []) {
+      if (!names.includes(method.name)) names.push(method.name);
+    }
+  }
+  return names.map((name, idx) => ({
+    name,
+    color: PALETTE[idx % PALETTE.length],
+    points: runs.map((run, i) => {
+      const method = (run.methods || []).find(m => m.name === name);
+      const y = method ? method[metric.id] : null;
+      return { x: i, y, run, title: run.name, method: name };
+    }).filter(p => p.y != null),
+  }));
+}
+
+function activeSeries(series) {
+  return series.filter(s => !S.hidden.has(s.name));
+}
+
+function formatValue(value) {
+  if (value == null || Number.isNaN(value)) return "—";
+  const unit = metricDef().unit;
+  const digits = Math.abs(value) >= 100 ? 0 : 1;
+  return value.toFixed(digits) + unit;
+}
+
+function formatAxis(iso) {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso || "";
+  return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
+function formatWhen(iso) {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso || "";
+  return d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+
+function deltaText(a, b) {
+  if (a == null || b == null) return "";
+  const diff = b - a;
+  const better = metricDef().better;
+  const good = better === "up" ? diff > 0.05 : diff < -0.05;
+  const bad = better === "up" ? diff < -0.05 : diff > 0.05;
+  const sign = diff > 0 ? "+" : "";
+  const cls = good ? "up" : bad ? "down" : "";
+  const digits = Math.abs(diff) >= 100 ? 0 : 1;
+  return `<span class="${cls}">${sign}${diff.toFixed(digits)}${metricDef().unit}</span>`;
+}
+
+function render() {
+  const runs = visibleRuns();
+  const labelingN = S.payload.runs.filter(r => r.kind === "labeling").length;
+  const processN = S.payload.runs.filter(r => r.kind === "process").length;
+  const demoNote = S.demo ? " Example data, not your files." : "";
+  document.getElementById("lede").textContent =
+    `${labelingN} labeling · ${processN} processing.${demoNote}`;
+  document.getElementById("kind-labeling").setAttribute("aria-pressed", String(S.kind === "labeling"));
+  document.getElementById("kind-process").setAttribute("aria-pressed", String(S.kind === "process"));
+
+  const empty = document.getElementById("empty");
+  const board = document.getElementById("board");
+  if (!runs.length) {
+    board.hidden = true;
+    empty.hidden = false;
+    empty.innerHTML = S.payload.runs.length
+      ? `<p>No ${S.kind === "labeling" ? "labeling" : "processing"} runs yet.</p>`
+      : `<p>No traces yet. Labeling runs are read from <code>runs/&lt;name&gt;/trace.json</code>. Processing runs are read from <code>t.json</code>, <code>runs/&lt;name&gt;/process.json</code>, and JSON files dropped in <code>data/results/</code>.</p>
+         <p><a href="?demo=1">Preview with example runs</a></p>`;
+    return;
+  }
+  empty.hidden = true;
+  board.hidden = false;
+
+  const select = document.getElementById("metric");
+  select.innerHTML = "";
+  for (const metric of METRICS[S.kind]) {
+    const opt = document.createElement("option");
+    opt.value = metric.id;
+    opt.textContent = metric.label;
+    opt.selected = metric.id === S.metric;
+    select.appendChild(opt);
+  }
+
+  const series = seriesFor(runs);
+  const shown = activeSeries(series);
+  renderLegend(series);
+  renderDelta(shown);
+  renderChart(runs, shown);
+  renderTable(runs, shown);
+  renderSkipped();
+  if (S.selected && !runs.some(r => r.id === S.selected)) {
+    S.selected = null;
+    S.detail = null;
+  }
+  renderDetail();
+}
+
+function renderLegend(series) {
+  const host = document.getElementById("legend");
+  host.innerHTML = "";
+  if (series.length < 2) return;
+  for (const item of series) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "series" + (S.hidden.has(item.name) ? " off" : "");
+    const sw = document.createElement("span");
+    sw.className = "swatch";
+    sw.style.background = item.color;
+    btn.append(sw, document.createTextNode(item.name));
+    btn.addEventListener("click", () => {
+      if (S.hidden.has(item.name)) S.hidden.delete(item.name);
+      else S.hidden.add(item.name);
+      render();
+    });
+    host.appendChild(btn);
+  }
+}
+
+function renderDelta(shown) {
+  const host = document.getElementById("delta");
+  const focus = shown[0];
+  if (!focus || focus.points.length < 2) {
+    host.textContent = shown.length ? "One point so far." : "Every series is hidden.";
+    return;
+  }
+  const view = currentView(focus.points);
+  const inside = focus.points.filter(p => p.x >= view[0] - 1e-6 && p.x <= view[1] + 1e-6);
+  if (inside.length < 2) {
+    host.textContent = focus.name;
+    return;
+  }
+  const first = inside[0];
+  const last = inside[inside.length - 1];
+  host.innerHTML = `${escapeHtml(focus.name)} ${formatValue(first.y)} → ${formatValue(last.y)} ${deltaText(first.y, last.y)} in view`;
+}
+
+function currentView(points) {
+  const xs = points.map(p => p.x);
+  const full = [Math.min(...xs), Math.max(...xs)];
+  if (!S.view) return full;
+  return S.view;
+}
+
+function renderChart(runs, shown) {
+  const width = chart.clientWidth || 980;
+  const height = 360;
+  chart.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  chart.setAttribute("aria-label", metricDef().label + " across runs");
+  const pad = { t: 18, r: 36, b: 36, l: 58 };
+  const allPoints = shown.flatMap(s => s.points);
+  if (!allPoints.length) {
+    chart.innerHTML = "";
+    return;
+  }
+  const view = currentView(allPoints);
+  const span = Math.max(view[1] - view[0], 1e-6);
+  const ys = allPoints.filter(p => p.x >= view[0] - 0.5 && p.x <= view[1] + 0.5).map(p => p.y);
+  const yValues = ys.length ? ys : allPoints.map(p => p.y);
+  let yMin = Math.min(...yValues);
+  let yMax = Math.max(...yValues);
+  if (yMin === yMax) { yMin -= 1; yMax += 1; }
+  const yPad = (yMax - yMin) * 0.12;
+  yMin -= yPad;
+  yMax += yPad;
+  const plotW = width - pad.l - pad.r;
+  const plotH = height - pad.t - pad.b;
+  const sx = x => pad.l + ((x - view[0]) / span) * plotW;
+  const sy = y => pad.t + plotH - ((y - yMin) / (yMax - yMin)) * plotH;
+  chart._geom = { pad, view, span, yMin, yMax, sx, sy, plotW, plotH, width, height, runs };
+
+  const parts = [];
+  parts.push(`<rect x="${pad.l}" y="${pad.t}" width="${plotW}" height="${plotH}" fill="none" stroke="#d8d1c4"/>`);
+  for (let t = 0; t < 4; t++) {
+    const yv = yMin + ((yMax - yMin) * t) / 3;
+    const y = sy(yv);
+    parts.push(`<line x1="${pad.l}" y1="${y}" x2="${pad.l + plotW}" y2="${y}" stroke="#ece6db"/>`);
+    parts.push(`<text x="${pad.l - 8}" y="${y + 3}" text-anchor="end" font-size="11">${formatValue(yv)}</text>`);
+  }
+  const labelEvery = Math.max(1, Math.ceil(span / 6));
+  for (let i = Math.ceil(view[0]); i <= Math.floor(view[1]); i += labelEvery) {
+    if (!runs[i]) continue;
+    const x = sx(i);
+    parts.push(`<text x="${x}" y="${height - 12}" text-anchor="middle" font-size="11">${escapeHtml(formatAxis(runs[i].started_at))}</text>`);
+  }
+  for (const item of shown) {
+    const visible = item.points.filter(p => p.x >= view[0] - 0.01 && p.x <= view[1] + 0.01);
+    if (visible.length > 1) {
+      const d = visible.map((p, i) => `${i ? "L" : "M"}${sx(p.x).toFixed(1)},${sy(p.y).toFixed(1)}`).join(" ");
+      parts.push(`<path d="${d}" fill="none" stroke="${item.color}" stroke-width="1.6"/>`);
+    }
+    for (const p of visible) {
+      const selected = S.selected === p.run.id;
+      parts.push(`<circle cx="${sx(p.x)}" cy="${sy(p.y)}" r="${selected ? 5 : 3.5}" fill="${selected ? "#1c1915" : item.color}"/>`);
+    }
+  }
+  if (S.hover != null && runs[S.hover]) {
+    const x = sx(S.hover);
+    parts.push(`<line x1="${x}" y1="${pad.t}" x2="${x}" y2="${pad.t + plotH}" stroke="#1c1915" stroke-opacity="0.35"/>`);
+  }
+  chart.innerHTML = parts.join("");
+}
+
+function renderTable(runs, shown) {
+  const head = document.getElementById("head");
+  const body = document.getElementById("rows");
+  head.innerHTML = "";
+  body.innerHTML = "";
+  const hr = document.createElement("tr");
+  const titles = S.kind === "labeling"
+    ? ["Run", "When", "Cycles", "Beads", metricDef().label]
+    : ["Run", "Commit", "Crop", "Beads", "Time", "Vs previous"];
+  for (const title of titles) {
+    const th = document.createElement("th");
+    th.textContent = title;
+    hr.appendChild(th);
+  }
+  head.appendChild(hr);
+  const focus = shown[0];
+  runs.forEach((run, i) => {
+    const tr = document.createElement("tr");
+    tr.className = "run" + (S.selected === run.id ? " selected" : "");
+    const cells = S.kind === "labeling"
+      ? labelingCells(run, focus)
+      : processCells(run, runs[i - 1]);
+    for (const value of cells) {
+      const td = document.createElement("td");
+      if (value instanceof Node) td.appendChild(value);
+      else td.textContent = value;
+      tr.appendChild(td);
+    }
+    tr.addEventListener("click", () => selectRun(run.id));
+    body.appendChild(tr);
+  });
+}
+
+function labelingCells(run, focus) {
+  const method = focus ? (run.methods || []).find(m => m.name === focus.name) : null;
+  const value = method ? formatValue(method[metricDef().id]) : "—";
+  const num = document.createElement("span");
+  num.className = "num";
+  num.textContent = value;
+  return [run.name, formatWhen(run.started_at), run.num_cycles ?? "—", run.num_beads != null ? Math.round(run.num_beads).toLocaleString() : "—", num];
+}
+
+function processCells(run, prev) {
+  const time = document.createElement("span");
+  time.className = "num";
+  time.textContent = formatValue(run.total_duration_s);
+  const delta = document.createElement("span");
+  delta.className = "num";
+  if (prev) delta.innerHTML = deltaText(prev.total_duration_s, run.total_duration_s);
+  else delta.textContent = "—";
+  const beads = run.counts && run.counts.beads != null ? Math.round(run.counts.beads).toLocaleString() : "—";
+  return [run.name, run.git_commit || "—", run.max_size != null ? Math.round(run.max_size).toLocaleString() : "—", beads, time, delta];
+}
+
+function renderSkipped() {
+  const host = document.getElementById("skipped");
+  const skipped = S.payload.skipped || [];
+  if (!skipped.length) { host.hidden = true; return; }
+  host.hidden = false;
+  host.textContent = `${skipped.length} file${skipped.length === 1 ? "" : "s"} skipped. ${skipped[0].path}: ${skipped[0].error}`;
+}
+
+async function selectRun(id) {
+  S.selected = id;
+  S.detail = null;
+  render();
+  const resp = await fetch("/api/run?" + demoQuery() + "id=" + encodeURIComponent(id));
+  if (!resp.ok) return;
+  const payload = await resp.json();
+  if (S.selected !== id) return;
+  S.detail = payload;
+  renderDetail();
+}
+
+function renderDetail() {
+  const host = document.getElementById("detail");
+  if (!S.selected || !S.detail) {
+    host.hidden = !S.selected;
+    if (S.selected) host.innerHTML = "<p class='meta'>Opening run…</p>";
+    return;
+  }
+  host.hidden = false;
+  const summary = S.detail.summary;
+  const trace = S.detail.trace || {};
+  host.innerHTML = "";
+  const h2 = document.createElement("h2");
+  h2.textContent = summary.name;
+  const meta = document.createElement("p");
+  meta.className = "meta";
+  meta.textContent = detailMeta(summary, trace);
+  host.append(h2, meta);
+  if (summary.kind === "process") host.append(processDetail(summary, trace));
+  else host.append(labelingDetail(summary, trace));
+}
+
+function detailMeta(summary, trace) {
+  if (summary.kind === "process") {
+    const bits = [summary.status, formatWhen(summary.started_at)];
+    if (summary.git_commit) bits.push(summary.git_commit);
+    if (summary.model_name) bits.push(summary.model_name);
+    if (summary.max_size) bits.push("crop " + Math.round(summary.max_size));
+    if (summary.counts && summary.counts.beads != null) bits.push(Math.round(summary.counts.beads).toLocaleString() + " beads");
+    if (summary.error) bits.push(String(summary.error));
+    return bits.join(" · ");
+  }
+  const cfg = trace.config || {};
+  return [formatWhen(summary.started_at), cfg.num_cycles != null ? cfg.num_cycles + " cycles" : "", cfg.num_beads != null ? Math.round(cfg.num_beads).toLocaleString() + " beads" : "", cfg.crop_size ? "crop " + cfg.crop_size : ""].filter(Boolean).join(" · ");
+}
+
+function processDetail(summary, trace) {
+  const wrap = document.createElement("div");
+  const stages = summary.stages && summary.stages.length ? summary.stages : summary.steps || [];
+  wrap.append(disclosure("Stages", true, (body) => {
+    body.append(stepChart(stages));
+  }));
+  const events = Array.isArray(trace.events) ? trace.events : [];
+  if (events.length) {
+    wrap.append(disclosure("Events", false, (body) => {
+      const table = document.createElement("table");
+      const head = document.createElement("tr");
+      for (const title of ["Offset", "Duration", "Message"]) {
+        const th = document.createElement("th");
+        th.textContent = title;
+        head.appendChild(th);
+      }
+      const thead = document.createElement("thead");
+      thead.appendChild(head);
+      const tbody = document.createElement("tbody");
+      for (const event of events) {
+        const tr = document.createElement("tr");
+        for (const value of [fmtSeconds(event.offset_s), fmtSeconds(event.duration_s), event.message || ""]) {
+          const td = document.createElement("td");
+          td.textContent = value;
+          tr.appendChild(td);
+        }
+        tbody.appendChild(tr);
+      }
+      table.append(thead, tbody);
+      body.appendChild(table);
+    }));
+  }
+  return wrap;
+}
+
+function labelingDetail(summary, trace) {
+  const wrap = document.createElement("div");
+  const methods = trace.methods || {};
+  wrap.append(disclosure("Methods", true, (body) => {
+    const table = document.createElement("table");
+    const head = document.createElement("tr");
+    for (const title of ["Method", "Valid", "Invalid", "Filtered", "Time"]) {
+      const th = document.createElement("th");
+      th.textContent = title;
+      head.appendChild(th);
+    }
+    const thead = document.createElement("thead");
+    thead.appendChild(head);
+    const tbody = document.createElement("tbody");
+    for (const [name, method] of Object.entries(methods)) {
+      const stats = method.final_stats || {};
+      const tr = document.createElement("tr");
+      for (const value of [name, pct(stats.valid_pct), pct(stats.invalid_pct), pct(stats.filtered_pct), method.elapsed_s != null ? method.elapsed_s.toFixed(1) + "s" : "—"]) {
+        const td = document.createElement("td");
+        td.textContent = value;
+        tr.appendChild(td);
+      }
+      tbody.appendChild(tr);
+    }
+    table.append(thead, tbody);
+    body.appendChild(table);
+  }));
+  for (const [name, method] of Object.entries(methods)) {
+    const pipeline = Array.isArray(method.pipeline) ? method.pipeline : [];
+    const sweep = pipeline.find(stage => stage && (stage.stage === "margin_sweep" || stage.stage === "percentile_sweep"));
+    if (sweep) {
+      wrap.append(disclosure(name + " sweep", false, (body) => body.append(sweepChart(sweep))));
+    }
+    if (method.voronoi_analysis && method.voronoi_analysis.per_cycle_stats) {
+      wrap.append(disclosure(name + " cycles", false, (body) => body.append(cycleTable(method.voronoi_analysis))));
+    }
+    const segs = Array.isArray(method.segmentation) ? method.segmentation.filter(seg => seg.preview) : [];
+    if (segs.length) {
+      wrap.append(disclosure(name + " previews", false, (body) => body.append(thumbs(segs))));
+    }
+  }
+  return wrap;
+}
+
+function disclosure(title, open, fill) {
+  const details = document.createElement("details");
+  details.className = "disclosure";
+  details.open = open;
+  const summary = document.createElement("summary");
+  summary.textContent = title;
+  const body = document.createElement("div");
+  body.className = "body";
+  details.append(summary, body);
+  fill(body);
+  return details;
+}
+
+function collapseSteps(steps) {
+  const out = [];
+  const groups = new Map();
+  for (const step of steps) {
+    const tile = String(step.message).match(/^(.*) \(tile \d+\/\d+\)$/);
+    if (!tile) {
+      out.push(step);
+      continue;
+    }
+    const key = tile[1] + " tiles";
+    let grouped = groups.get(key);
+    if (!grouped) {
+      grouped = { message: key, duration_s: 0, parts: 0 };
+      groups.set(key, grouped);
+      out.push(grouped);
+    }
+    grouped.duration_s += step.duration_s;
+    grouped.parts += 1;
+  }
+  return out;
+}
+
+function stepChart(steps) {
+  steps = collapseSteps(steps);
+  if (!steps.length) {
+    const note = document.createElement("p");
+    note.className = "meta";
+    note.textContent = "No step timings.";
+    return note;
+  }
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.classList.add("mini");
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", "Step durations");
+  const width = 980;
+  const rowH = 22;
+  const height = 8 + steps.length * rowH;
+  svg.style.height = height + "px";
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  const max = Math.max(...steps.map(s => s.duration_s), 1);
+  const labelX = 390;
+  steps.forEach((step, i) => {
+    const y = 4 + i * rowH;
+    const w = (step.duration_s / max) * (width - labelX - 70);
+    const bar = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+    bar.setAttribute("x", String(labelX));
+    bar.setAttribute("y", String(y));
+    bar.setAttribute("width", String(Math.max(w, 1)));
+    bar.setAttribute("height", String(rowH - 10));
+    bar.setAttribute("fill", "#1f4d45");
+    const label = document.createElementNS("http://www.w3.org/2000/svg", "text");
+    label.setAttribute("x", String(labelX - 8));
+    label.setAttribute("y", String(y + rowH * 0.45));
+    label.setAttribute("text-anchor", "end");
+    label.setAttribute("font-size", "12");
+    label.textContent = step.message;
+    const value = document.createElementNS("http://www.w3.org/2000/svg", "text");
+    value.setAttribute("x", String(labelX + 6 + w));
+    value.setAttribute("y", String(y + rowH * 0.45));
+    value.setAttribute("font-size", "12");
+    value.textContent = step.duration_s.toFixed(1) + "s";
+    svg.append(label, bar, value);
+    const total = steps.reduce((sum, item) => sum + item.duration_s, 0);
+    const tileNote = step.parts ? ` · ${step.parts} tiles` : "";
+    bar.addEventListener("pointerenter", (event) => showTip(event, `<strong>${escapeHtml(step.message)}${tileNote}</strong><div class="row"><span>${step.duration_s.toFixed(1)}s</span><span>${(100 * step.duration_s / total).toFixed(0)}%</span></div>`));
+  });
+  svg.addEventListener("pointerleave", hideTip);
+  return svg;
+}
+
+function sweepChart(stage) {
+  const counts = stage.counts || {};
+  const rows = Object.values(counts).filter(row => row && typeof row === "object");
+  const xKey = stage.stage === "margin_sweep" ? "min_margin_ratio" : "threshold";
+  rows.sort((a, b) => (a[xKey] || 0) - (b[xKey] || 0));
+  const legend = document.createElement("p");
+  legend.className = "meta";
+  legend.append(
+    colored("Valid", "#1f4d45"),
+    document.createTextNode("  "),
+    colored("Invalid", "#8c3a2a"),
+    document.createTextNode("  "),
+    colored("Filtered", "#8a6a2f"),
+  );
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.classList.add("mini");
+  svg.setAttribute("viewBox", "0 0 980 220");
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", "Sweep");
+  const series = [
+    { key: "valid_pct", color: "#1f4d45", name: "Valid" },
+    { key: "invalid_pct", color: "#8c3a2a", name: "Invalid" },
+    { key: "filtered_pct", color: "#8a6a2f", name: "Filtered" },
+  ];
+  const ys = rows.flatMap(row => series.map(s => Number(row[s.key]))).filter(v => !Number.isNaN(v));
+  const yMin = Math.min(...ys, 0);
+  const yMax = Math.max(...ys, 1);
+  const pad = { t: 16, r: 16, b: 32, l: 48 };
+  const sx = i => pad.l + (rows.length === 1 ? 400 : (i / (rows.length - 1)) * (980 - pad.l - pad.r));
+  const sy = y => pad.t + (220 - pad.t - pad.b) * (1 - (y - yMin) / (yMax - yMin || 1));
+  for (const item of series) {
+    const d = rows.map((row, i) => `${i ? "L" : "M"}${sx(i)},${sy(Number(row[item.key]))}`).join(" ");
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("d", d);
+    path.setAttribute("fill", "none");
+    path.setAttribute("stroke", item.color);
+    path.setAttribute("stroke-width", "1.6");
+    svg.appendChild(path);
+    rows.forEach((row, i) => {
+      const dot = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+      dot.setAttribute("cx", sx(i));
+      dot.setAttribute("cy", sy(Number(row[item.key])));
+      dot.setAttribute("r", "3.5");
+      dot.setAttribute("fill", item.color);
+      dot.addEventListener("pointerenter", (event) => {
+        const x = row[xKey];
+        showTip(event, `<strong>${item.name} at ${x}</strong><div class="row"><span>${Number(row[item.key]).toFixed(1)}%</span></div>`);
+      });
+      svg.appendChild(dot);
+    });
+  }
+  svg.addEventListener("pointerleave", hideTip);
+  const wrap = document.createElement("div");
+  wrap.append(legend, svg);
+  return wrap;
+}
+
+function colored(text, color) {
+  const span = document.createElement("span");
+  span.textContent = text;
+  span.style.color = color;
+  return span;
+}
+
+function cycleTable(vor) {
+  const table = document.createElement("table");
+  const head = document.createElement("tr");
+  for (const title of ["Cycle", "Mean", "Median", "Surviving"]) {
+    const th = document.createElement("th");
+    th.textContent = title;
+    head.appendChild(th);
+  }
+  const thead = document.createElement("thead");
+  thead.appendChild(head);
+  const tbody = document.createElement("tbody");
+  for (const [name, stats] of Object.entries(vor.per_cycle_stats || {})) {
+    const tr = document.createElement("tr");
+    for (const value of [name, num(stats.mean_assigned, 3), num(stats.median_assigned, 3), stats.n_surviving != null ? Math.round(stats.n_surviving).toLocaleString() : "—"]) {
+      const td = document.createElement("td");
+      td.textContent = value;
+      tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+  }
+  const note = document.createElement("p");
+  note.className = "meta";
+  note.textContent = `${Math.round(vor.n_beads_total).toLocaleString()} beads · ${Math.round(vor.n_beads_after_filter).toLocaleString()} after filter`;
+  table.append(thead, tbody);
+  const wrap = document.createElement("div");
+  wrap.append(note, table);
+  return wrap;
+}
+
+function thumbs(segs) {
+  const wrap = document.createElement("div");
+  wrap.className = "thumbs";
+  for (const seg of segs) {
+    const img = document.createElement("img");
+    img.src = seg.preview;
+    img.alt = `cycle ${seg.cycle} layer ${seg.layer}`;
+    img.title = img.alt + (seg.n_instances != null ? ` · ${seg.n_instances} instances` : "");
+    img.addEventListener("click", () => img.classList.toggle("open"));
+    wrap.appendChild(img);
+  }
+  return wrap;
+}
+
+function showTip(event, html) {
+  tip.hidden = false;
+  tip.innerHTML = html;
+  placeTip(event.clientX, event.clientY);
+}
+
+function hideTip() { tip.hidden = true; S.hover = null; }
+
+function placeTip(clientX, clientY) {
+  tip.style.left = (clientX + 14) + "px";
+  tip.style.top = (clientY + 14) + "px";
+  const rect = tip.getBoundingClientRect();
+  if (rect.right > window.innerWidth - 8) tip.style.left = Math.max(8, clientX - rect.width - 14) + "px";
+  if (rect.bottom > window.innerHeight - 8) tip.style.top = Math.max(8, clientY - rect.height - 14) + "px";
+}
+
+function pointerToIndex(event) {
+  const geom = chart._geom;
+  if (!geom) return null;
+  const rect = chart.getBoundingClientRect();
+  const x = ((event.clientX - rect.left) / rect.width) * geom.width;
+  const dataX = geom.view[0] + ((x - geom.pad.l) / geom.plotW) * geom.span;
+  const index = Math.round(dataX);
+  if (index < 0 || index >= geom.runs.length) return null;
+  if (x < geom.pad.l || x > geom.pad.l + geom.plotW) return null;
+  return index;
+}
+
+chart.addEventListener("pointermove", (event) => {
+  if (S.drag) {
+    const geom = chart._geom;
+    const dx = event.clientX - S.drag.x;
+    if (Math.abs(dx) > 3) S.drag.moved = true;
+    const shift = (dx / chart.getBoundingClientRect().width) * (geom.width / geom.plotW) * geom.span;
+    const next = [S.drag.view[0] - shift, S.drag.view[1] - shift];
+    const max = geom.runs.length - 1;
+    const span = next[1] - next[0];
+    if (next[0] < 0) { next[0] = 0; next[1] = span; }
+    if (next[1] > max) { next[1] = max; next[0] = max - span; }
+    S.view = next;
+    renderChart(geom.runs, activeSeries(seriesFor(geom.runs)));
+    return;
+  }
+  const index = pointerToIndex(event);
+  S.hover = index;
+  const runs = visibleRuns();
+  renderChart(runs, activeSeries(seriesFor(runs)));
+  if (index == null) { hideTip(); return; }
+  const run = runs[index];
+  const lines = [`<strong>${escapeHtml(run.name)}</strong>`, `<div class="row"><span>${escapeHtml(formatWhen(run.started_at))}</span></div>`];
+  if (run.kind === "process") {
+    const prev = runs[index - 1];
+    lines.push(`<div class="row"><span>Time</span><span>${formatValue(run.total_duration_s)} ${prev ? deltaText(prev.total_duration_s, run.total_duration_s) : ""}</span></div>`);
+  } else {
+    for (const method of run.methods || []) {
+      if (S.hidden.has(method.name)) continue;
+      const prevRun = runs[index - 1];
+      const prev = prevRun && (prevRun.methods || []).find(m => m.name === method.name);
+      const y = method[metricDef().id];
+      lines.push(`<div class="row"><span>${escapeHtml(method.name)}</span><span>${formatValue(y)} ${prev ? deltaText(prev[metricDef().id], y) : ""}</span></div>`);
+    }
+  }
+  showTip(event, lines.join(""));
+});
+
+chart.addEventListener("pointerdown", (event) => {
+  const geom = chart._geom;
+  if (!geom) return;
+  S.drag = { x: event.clientX, view: geom.view.slice(), moved: false };
+  chart.setPointerCapture(event.pointerId);
+});
+
+chart.addEventListener("pointerup", (event) => {
+  if (!S.drag) return;
+  const moved = S.drag.moved;
+  S.drag = null;
+  if (!moved) {
+    const index = pointerToIndex(event);
+    const runs = visibleRuns();
+    if (index != null) selectRun(runs[index].id);
+  } else {
+    render();
+  }
+});
+
+chart.addEventListener("pointerleave", () => {
+  if (S.drag) return;
+  hideTip();
+  renderChart(visibleRuns(), activeSeries(seriesFor(visibleRuns())));
+});
+
+chart.addEventListener("wheel", (event) => {
+  const geom = chart._geom;
+  if (!geom || geom.runs.length < 2) return;
+  event.preventDefault();
+  const rect = chart.getBoundingClientRect();
+  const x = ((event.clientX - rect.left) / rect.width) * geom.width;
+  const t = Math.min(1, Math.max(0, (x - geom.pad.l) / geom.plotW));
+  const factor = event.deltaY > 0 ? 1.2 : 0.8;
+  const span = Math.max((geom.view[1] - geom.view[0]) * factor, 0.8);
+  const anchor = geom.view[0] + t * (geom.view[1] - geom.view[0]);
+  let lo = anchor - t * span;
+  let hi = lo + span;
+  const max = geom.runs.length - 1;
+  if (hi - lo >= max) { S.view = null; }
+  else {
+    if (lo < 0) { hi -= lo; lo = 0; }
+    if (hi > max) { lo -= hi - max; hi = max; }
+    S.view = [lo, hi];
+  }
+  render();
+}, { passive: false });
+
+chart.addEventListener("dblclick", () => { S.view = null; render(); });
+
+document.getElementById("kind-labeling").addEventListener("click", () => { S.kind = "labeling"; S.metric = "valid_pct"; S.hidden.clear(); S.view = null; S.selected = null; render(); });
+document.getElementById("kind-process").addEventListener("click", () => { S.kind = "process"; S.metric = "total_duration_s"; S.hidden.clear(); S.view = null; S.selected = null; render(); });
+document.getElementById("metric").addEventListener("change", (event) => { S.metric = event.target.value; render(); });
+document.getElementById("reload").addEventListener("click", () => loadIndex().catch(showLoadError));
+window.addEventListener("resize", () => renderChart(visibleRuns(), activeSeries(seriesFor(visibleRuns()))));
+
+function pct(value) { return value == null ? "—" : Number(value).toFixed(1) + "%"; }
+function num(value, digits) { return value == null ? "—" : Number(value).toFixed(digits); }
+function fmtSeconds(value) { return value == null ? "—" : Number(value).toFixed(2) + "s"; }
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
+}
+function showLoadError(err) {
+  document.getElementById("lede").textContent = "Could not load runs.";
+  document.getElementById("empty").hidden = false;
+  document.getElementById("empty").textContent = err.message;
+}
+
+loadIndex().catch(showLoadError);
+if (!S.demo) setInterval(() => loadIndex().catch(() => {}), 5000);
+</script>
+</body>
+</html>
