@@ -500,7 +500,102 @@ class TestMainWindow:
                 "/tmp/export/beads_result.csv", index=False
             )
 
-    def test_start_export_flow_forwards_selected_tiff_targets(self, mock_main_window):
+    def test_start_export_flow_ready_writes_location_and_color_only(
+        self, mock_main_window, mock_file_item
+    ):
+        window = mock_main_window
+        import pandas as pd
+
+        mock_file_item.beads = pd.DataFrame(
+            {
+                "x": [1.0],
+                "y": [2.0],
+                "cy0": [1],
+                "cy1": [2],
+                "cy0_confidence": [0.4],
+                "cy1_confidence": [0.8],
+            }
+        )
+        window.vm.reference_item = mock_file_item
+        window.vm.files[mock_file_item.path] = mock_file_item
+        window.vm.dataset_cycle_assignments = {0: mock_file_item}
+        window.vm.dataset_assignment_valid = True
+
+        dialog_instance = MagicMock()
+        dialog_instance.exec.return_value = True
+        dialog_instance.get_selected_tiff_files.return_value = []
+        dialog_instance.should_export_beads.return_value = True
+        dialog_instance.get_beads_format.return_value = "csv"
+        dialog_instance.get_beads_content.return_value = "ready"
+        exported = {}
+
+        def capture_csv(self, path, index=False):
+            exported["columns"] = list(self.columns)
+            exported["path"] = path
+
+        with (
+            patch("view.main_window.ExportSelectionDialog", return_value=dialog_instance),
+            patch("view.main_window.QFileDialog.getExistingDirectory", return_value="/tmp/export"),
+            patch("pandas.DataFrame.to_csv", capture_csv),
+        ):
+            window.start_export_flow()
+
+        assert exported["path"] == "/tmp/export/beads_result.csv"
+        assert exported["columns"] == ["x", "y", "cy0", "cy1"]
+
+    def test_start_export_flow_comprehensive_includes_confidence(
+        self, mock_main_window, mock_file_item
+    ):
+        window = mock_main_window
+        import pandas as pd
+
+        mock_file_item.beads = pd.DataFrame(
+            {
+                "x": [1.0],
+                "y": [2.0],
+                "cy0": [1],
+                "cy1": [2],
+                "cy0_confidence": [0.4],
+                "cy1_confidence": [0.8],
+            }
+        )
+        window.vm.reference_item = mock_file_item
+        window.vm.files[mock_file_item.path] = mock_file_item
+        window.vm.dataset_cycle_assignments = {0: mock_file_item}
+        window.vm.dataset_assignment_valid = True
+
+        dialog_instance = MagicMock()
+        dialog_instance.exec.return_value = True
+        dialog_instance.get_selected_tiff_files.return_value = []
+        dialog_instance.should_export_beads.return_value = True
+        dialog_instance.get_beads_format.return_value = "csv"
+        dialog_instance.get_beads_content.return_value = "comprehensive"
+        exported = {}
+
+        def capture_csv(self, path, index=False):
+            exported["columns"] = list(self.columns)
+            exported["confidence"] = float(self.loc[0, "cy0_confidence"])
+
+        with (
+            patch("view.main_window.ExportSelectionDialog", return_value=dialog_instance),
+            patch("view.main_window.QFileDialog.getExistingDirectory", return_value="/tmp/export"),
+            patch("pandas.DataFrame.to_csv", capture_csv),
+        ):
+            window.start_export_flow()
+
+        assert exported["columns"] == [
+            "x",
+            "y",
+            "cy0",
+            "cy1",
+            "cy0_confidence",
+            "cy1_confidence",
+        ]
+        assert exported["confidence"] == 0.4
+
+    def test_start_export_flow_forwards_selected_tiff_targets(
+        self, mock_main_window
+    ):
         window = mock_main_window
         reference_item = FileItem(path="/tmp/ref.tif")
         cycle_item = FileItem(path="/tmp/cycle2.tif")

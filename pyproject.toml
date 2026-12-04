@@ -76,7 +76,10 @@ disallow_untyped_defs = true # This forces the agent to use type hints
 
 [tool.pytest.ini_options]
 minversion = "6.0"
-addopts = "-ra -q"
+addopts = "-ra -q -m 'not benchmark'"
+markers = [
+    "benchmark: streamed StarDist memory and timing checks",
+]
 testpaths = [
     "tests",
 ]

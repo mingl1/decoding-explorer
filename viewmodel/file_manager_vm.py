@@ -15,7 +15,7 @@ import image_processing
 from model.file_item import FileItem
 from model.status_enum import FileStatus
 from view.alignment_preview_dialog import AlignmentPreviewDialog
-from viewmodel.file_io import load_image
+from viewmodel.file_io import load_and_constrain_image, load_image
 from viewmodel.tasks import (
     bead_generation_task,
     bead_upload_task,
@@ -245,6 +245,8 @@ class FileManagerVM(QObject):
         # if bf is None:
         # return
         cycles = most_updated_file.cycles if most_updated_file.cycles else {}
+        if not cycles and most_updated_file.cycle_files:
+            cycles = self._load_cycles_for_inspect(most_updated_file)
         bboxs = (
             most_updated_file.bboxs
             if most_updated_file.bboxs is not None
@@ -280,6 +282,14 @@ class FileManagerVM(QObject):
             protein_profile,
             most_updated_file.metadata.max_size,
         )
+
+    def _load_cycles_for_inspect(self, file_item: FileItem) -> dict:
+        loaded = {}
+        max_size = int(file_item.metadata.max_size)
+        for cycle_num, cycle_file in sorted(file_item.cycle_files.items()):
+            stored = self.files.get(cycle_file.path, cycle_file)
+            loaded[f"cy{cycle_num}"] = load_and_constrain_image(stored, max_size)
+        return loaded
 
     def _extract_brightfield_image(
         self,
@@ -710,11 +720,24 @@ class FileManagerVM(QObject):
 
         if dialog.exec() == QDialog.DialogCode.Accepted:
             to_be_updated = []
+            tile_alignments = None
+            if self.register_thread is not None:
+                tile_alignments = getattr(
+                    self.register_thread, "tile_alignments", None
+                )
+            transforms_ready = (
+                isinstance(tile_alignments, list)
+                and len(tile_alignments) == len(aligned_tifs)
+                and len(aligned_tifs) == len(selected)
+            )
+            from align_arrays import store_aligned_result
+
             for i, f in enumerate(selected):
                 my_f = self.files.get(f.path)
                 if not my_f:
                     continue
-                my_f.working_image = aligned_tifs[i]
+                transform = tile_alignments[i] if transforms_ready else None
+                store_aligned_result(my_f, aligned_tifs[i], transform)
                 my_f.status = FileStatus.AUTO_ALIGNED
                 my_f.metadata.prefix = FileStatus.AUTO_ALIGNED.name.lower()
                 to_be_updated.append(my_f)

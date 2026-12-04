@@ -64,6 +64,18 @@ class TestExportSelectionDialog:
         assert dialog.get_beads_format() == "csv"
         assert dialog.beads_format_combo.currentText() == "CSV"
 
+    def test_beads_content_defaults_to_ready(self, qapp):
+        reference_item = FileItem(path="/tmp/reference.tif")
+        dialog = ExportSelectionDialog(
+            tiff_options=[("Cycle 1 (Reference)", reference_item, True)],
+            beads_enabled=True,
+            beads_checked=True,
+            beads_format="csv",
+        )
+
+        assert dialog.get_beads_content() == "ready"
+        assert dialog.beads_content_combo.currentText() == "Ready"
+
     def test_beads_format_enabled_state_follows_beads_checkbox(self, qapp):
         reference_item = FileItem(path="/tmp/reference.tif")
         dialog = ExportSelectionDialog(
@@ -74,7 +86,10 @@ class TestExportSelectionDialog:
         )
 
         assert dialog.beads_format_combo.isEnabled()
+        assert dialog.beads_content_combo.isEnabled()
         dialog.export_beads_checkbox.setChecked(False)
         assert not dialog.beads_format_combo.isEnabled()
+        assert not dialog.beads_content_combo.isEnabled()
         dialog.export_beads_checkbox.setChecked(True)
         assert dialog.beads_format_combo.isEnabled()
+        assert dialog.beads_content_combo.isEnabled()

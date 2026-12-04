@@ -26,6 +26,7 @@ from tqdm import tqdm
 from benchmark_tracer import _median_per_region, voronoi_from_centers_tiled
 from ensemble import compute_bead_profile_metrics
 from model.file_item import MetaData
+from process_trace import archive_process_trace
 
 
 def log(*msg):
@@ -1576,38 +1577,21 @@ def _predict_instances_with_generator(
 ):
     resolved_tiles = _resolve_stardist_n_tiles(model, img, n_tiles)
     expected_tiles = _count_total_tiles(resolved_tiles)
-    try:
-        return _predict_instances_dense_then_nms(
-            model=model,
-            img=img,
-            prob_thresh=prob_thresh,
-            nms_thresh=nms_thresh,
-            resolved_tiles=resolved_tiles,
-            expected_tiles=expected_tiles,
-            scale=scale,
-            progress_units_callback=progress_units_callback,
-            progress_stage=progress_stage,
-            progress_done_offset=progress_done_offset,
-            progress_total_units=progress_total_units,
-            progress_message_callback=progress_message_callback,
-            nms_message=nms_message,
-        )
-    except MemoryError:
-        return _predict_instances_sparse_generator(
-            model=model,
-            img=img,
-            prob_thresh=prob_thresh,
-            nms_thresh=nms_thresh,
-            resolved_tiles=resolved_tiles,
-            expected_tiles=expected_tiles,
-            scale=scale,
-            progress_units_callback=progress_units_callback,
-            progress_stage=progress_stage,
-            progress_done_offset=progress_done_offset,
-            progress_total_units=progress_total_units,
-            progress_message_callback=progress_message_callback,
-            nms_message=nms_message,
-        )
+    return _predict_instances_sparse_generator(
+        model=model,
+        img=img,
+        prob_thresh=prob_thresh,
+        nms_thresh=nms_thresh,
+        resolved_tiles=resolved_tiles,
+        expected_tiles=expected_tiles,
+        scale=scale,
+        progress_units_callback=progress_units_callback,
+        progress_stage=progress_stage,
+        progress_done_offset=progress_done_offset,
+        progress_total_units=progress_total_units,
+        progress_message_callback=progress_message_callback,
+        nms_message=nms_message,
+    )
 
 
 def stardist_segmentation(
@@ -2104,6 +2088,122 @@ def load_custom_model(model_dir: str):
     raise ValueError(f"No StarDist model found in {model_dir}")
 
 
+def _split_cycle_input(item):
+    if isinstance(item, tuple) and len(item) == 2:
+        return item[0], item[1]
+    return None, item
+
+
+def _stack_channel_count(image, file_item) -> int:
+    if image is not None and getattr(image, "ndim", 0) == 3:
+        return int(image.shape[0])
+    working = getattr(file_item, "working_image", None)
+    if working is not None and getattr(working, "ndim", 0) == 3:
+        return int(working.shape[0])
+    shape = tuple(getattr(file_item, "shape", ()) or ())
+    if len(shape) >= 3:
+        return int(shape[0])
+    return 1
+
+
+def fluorescence_layer_count(file_item, image=None) -> int:
+    metadata = getattr(file_item, "metadata", None)
+    flors_layers = getattr(metadata, "flors_layers", None)
+    if flors_layers is not None:
+        return len(flors_layers)
+    reference_channel = int(getattr(metadata, "reference_channel", 0) or 0)
+    return sum(
+        1
+        for index in range(_stack_channel_count(image, file_item))
+        if index > reference_channel
+    )
+
+
+def _copy_fluorescence_plane(image, file_item, layer_idx, max_size):
+    max_size = int(max_size)
+    layer_idx = int(layer_idx)
+    if image is not None:
+        if getattr(image, "ndim", 0) == 2:
+            plane = image[:max_size, :max_size]
+        else:
+            plane = image[layer_idx, :max_size, :max_size]
+        return np.array(plane, copy=True)
+    working = getattr(file_item, "working_image", None)
+    if working is not None and getattr(working, "ndim", 0) == 3:
+        return np.array(working[layer_idx, :max_size, :max_size], copy=True)
+    from align_arrays import read_aligned_plane
+
+    return read_aligned_plane(file_item, layer_idx, max_size)
+
+
+def _plane_reader(image, file_item, max_size):
+    def reader(channel_index, image=image, file_item=file_item, max_size=max_size):
+        return _copy_fluorescence_plane(image, file_item, channel_index, max_size)
+
+    return reader
+
+
+def _cycle_plane_reader(cycle, max_size):
+    if callable(cycle):
+        return cycle
+
+    def reader(channel_index, cycle=cycle, max_size=max_size):
+        height = min(int(max_size), int(cycle.shape[-2]))
+        width = min(int(max_size), int(cycle.shape[-1]))
+        return np.array(cycle[int(channel_index), :height, :width], copy=True)
+
+    return reader
+
+
+def _normalize_fluorescence_plane(plane):
+    img = np.array(plane, dtype=np.float32, copy=True)
+    img = (img - img.min()) / (img.max() - img.min() + 1e-8)
+    return normalize(img, 1, 99.8)
+
+
+def _infer_label_prob_lut(
+    model, img, prob_thresh, nms_thresh, n_tiles, progress_callback
+):
+    effective_prob_thresh = float(prob_thresh)
+    try:
+        lbl, det, _, _ = _predict_instances_with_generator(
+            model=model,
+            img=img,
+            prob_thresh=effective_prob_thresh,
+            nms_thresh=nms_thresh,
+            n_tiles=n_tiles,
+        )
+    except MemoryError:
+        retry_prob_thresh = max(effective_prob_thresh, 0.4)
+        if retry_prob_thresh <= effective_prob_thresh:
+            raise
+        if progress_callback:
+            progress_callback(
+                "Activation NMS memory pressure; retrying with stricter threshold"
+            )
+        lbl, det, _, _ = _predict_instances_with_generator(
+            model=model,
+            img=img,
+            prob_thresh=retry_prob_thresh,
+            nms_thresh=nms_thresh,
+            n_tiles=n_tiles,
+        )
+    if not isinstance(det, dict):
+        raise RuntimeError(
+            "Unexpected StarDist details payload. "
+            "Verify stardist==0.9.1 compatibility."
+        )
+    n_obj = int(lbl.max()) if getattr(lbl, "size", 0) else 0
+    prob_lut = np.zeros(n_obj + 1, dtype=np.float32)
+    if n_obj > 0 and "prob" in det and det["prob"] is not None:
+        probs = np.asarray(det["prob"], dtype=np.float32)
+        count = min(n_obj, int(probs.shape[0]))
+        prob_lut[1 : count + 1] = probs[:count]
+    labels = np.array(lbl, dtype=np.int32, copy=True)
+    del lbl, det
+    return labels, prob_lut
+
+
 def get_labels_from_cycles_with_prob(
     cycles,
     metadata_list: List[MetaData],
@@ -2116,20 +2216,7 @@ def get_labels_from_cycles_with_prob(
     progress_units_callback=None,
     progress_callback=None,
 ):
-    base_prob_thresh = float(prob_thresh)
     cycle_labels = []
-    tile_plan: list[list[Tuple[int, ...]]] = []
-    for i, cycle in enumerate(cycles):
-        flors_layers = metadata_list[i].flors_layers
-        if flors_layers is None:
-            raise ValueError("Fluorescence layers are not initialized.")
-        cycle_tiles: list[Tuple[int, ...]] = []
-        for layer_idx in flors_layers:
-            tile_img = cycle[layer_idx].astype(np.float32)[:max_size, :max_size]
-            tiles = _resolve_stardist_n_tiles(model, tile_img, n_tiles)
-            cycle_tiles.append(tiles)
-        tile_plan.append(cycle_tiles)
-
     total_channels = sum(
         len(md.flors_layers) for md in metadata_list if md.flors_layers is not None
     )
@@ -2138,6 +2225,67 @@ def get_labels_from_cycles_with_prob(
     for i, cycle in enumerate(tqdm(cycles, desc="Processing cycles")):
         layers_out = []
         flors_layers = metadata_list[i].flors_layers
+        if flors_layers is None:
+            raise ValueError("Fluorescence layers are not initialized.")
+        for layer_idx in flors_layers:
+            channels_done += 1
+            if progress_units_callback:
+                progress_units_callback(
+                    "activation_regions", channels_done, total_channels
+                )
+            if progress_callback:
+                progress_callback(
+                    f"Processing fluorescence channels ({channels_done}/{total_channels})"
+                )
+            plane = np.array(cycle[layer_idx, :max_size, :max_size], copy=True)
+            img = _normalize_fluorescence_plane(plane)
+            del plane
+            lbl, prob_lut = _infer_label_prob_lut(
+                model,
+                img,
+                prob_thresh,
+                nms_thresh,
+                n_tiles,
+                progress_callback,
+            )
+            del img
+            layers_out.append({"lbl": lbl, "prob_lut": prob_lut})
+        cycle_labels.append(layers_out)
+    return cycle_labels
+
+
+def label_and_assign_fluorescence(
+    bead_df,
+    plane_readers,
+    metadata_list,
+    max_size,
+    model,
+    block_size=700,
+    prob_thresh=0.1,
+    n_tiles=1,
+    nms_thresh=0.1,
+    progress_units_callback=None,
+    progress_callback=None,
+    min_center_prob=0.35,
+    min_patch_prob=None,
+    min_patch_support=21,
+    min_prob_margin=0,
+    center_vs_patch_margin=0.01,
+    invalid_value=0,
+    prob_col_suffix="_prob",
+    chunk_size=200_000,
+):
+    bead_df = bead_df.copy()
+    xs0 = np.rint(bead_df["x"].to_numpy()).astype(np.int32)
+    ys0 = np.rint(bead_df["y"].to_numpy()).astype(np.int32)
+    dx, dy = _patch_sample_offsets()
+    total_channels = sum(
+        len(md.flors_layers) for md in metadata_list if md.flors_layers is not None
+    )
+    total_channels = max(int(total_channels), 1)
+    channels_done = 0
+    for cycle_index, reader in enumerate(plane_readers):
+        flors_layers = metadata_list[cycle_index].flors_layers
         if flors_layers is None:
             raise ValueError("Fluorescence layers are not initialized.")
         for layer_pos, layer_idx in enumerate(flors_layers):
@@ -2150,65 +2298,41 @@ def get_labels_from_cycles_with_prob(
                 progress_callback(
                     f"Processing fluorescence channels ({channels_done}/{total_channels})"
                 )
-            img = cycle[layer_idx].astype(np.float32)[:max_size, :max_size]
-            img = (img - img.min()) / (img.max() - img.min() + 1e-8)
-            img = normalize(img, 1, 99.8)
-            effective_prob_thresh = base_prob_thresh
-            try:
-                lbl, det, _, _ = _predict_instances_with_generator(
-                    model=model,
-                    img=img,
-                    prob_thresh=effective_prob_thresh,
-                    nms_thresh=nms_thresh,
-                    n_tiles=tile_plan[i][layer_pos],
-                )
-            except MemoryError:
-                retry_prob_thresh = max(effective_prob_thresh, 0.4)
-                if retry_prob_thresh <= effective_prob_thresh:
-                    raise
-                if progress_callback:
-                    progress_callback(
-                        "Activation NMS memory pressure; retrying with stricter threshold"
-                    )
-                lbl, det, _, _ = _predict_instances_with_generator(
-                    model=model,
-                    img=img,
-                    prob_thresh=retry_prob_thresh,
-                    nms_thresh=nms_thresh,
-                    n_tiles=tile_plan[i][layer_pos],
-                )
-            if not isinstance(det, dict):
-                raise RuntimeError(
-                    "Unexpected StarDist details payload. "
-                    "Verify stardist==0.9.1 compatibility."
-                )
-            n_obj = int(lbl.max())
-            prob_lut = np.zeros(n_obj + 1, dtype=np.float32)
-            if n_obj > 0 and "prob" in det and det["prob"] is not None:
-                probs = np.asarray(det["prob"], dtype=np.float32)
-                m = min(n_obj, probs.shape[0])
-                prob_lut[1 : m + 1] = probs[:m]
-            layers_out.append({"lbl": lbl.astype(np.int32), "prob_lut": prob_lut})
-        cycle_labels.append(layers_out)
-    return cycle_labels
+            plane = reader(layer_idx)
+            img = _normalize_fluorescence_plane(plane)
+            del plane
+            lbl, prob_lut = _infer_label_prob_lut(
+                model,
+                img,
+                prob_thresh,
+                nms_thresh,
+                n_tiles,
+                progress_callback,
+            )
+            del img
+            _assign_one_label_layer(
+                bead_df,
+                lbl,
+                prob_lut,
+                xs0,
+                ys0,
+                dx,
+                dy,
+                f"cy{cycle_index}_{layer_pos}",
+                f"cy{cycle_index}_{layer_pos}{prob_col_suffix}",
+                min_center_prob,
+                min_patch_prob,
+                min_patch_support,
+                min_prob_margin,
+                center_vs_patch_margin,
+                invalid_value,
+                chunk_size,
+            )
+            del lbl, prob_lut
+    return bead_df
 
 
-def assign_beads_labels_with_prob_patch3x3_fallback(
-    bead_df,
-    cycle_labels,
-    min_center_prob=None,
-    min_patch_prob=None,
-    min_patch_support=2,
-    min_prob_margin=None,
-    center_vs_patch_margin=None,
-    invalid_value=0,
-    prob_col_suffix="_prob",
-    chunk_size=200_000,
-):
-    bead_df = bead_df.copy()
-    xs0 = np.rint(bead_df["x"].to_numpy()).astype(np.int32)
-    ys0 = np.rint(bead_df["y"].to_numpy()).astype(np.int32)
-    n_rows = xs0.size
+def _patch_sample_offsets():
     dx = np.array(
         [
             -2,
@@ -2269,94 +2393,148 @@ def assign_beads_labels_with_prob_patch3x3_fallback(
         ],
         dtype=np.int32,
     )
+    return dx, dy
+
+
+def _assign_one_label_layer(
+    bead_df,
+    lbl,
+    prob_lut,
+    xs0,
+    ys0,
+    dx,
+    dy,
+    column_name,
+    prob_column_name,
+    min_center_prob,
+    min_patch_prob,
+    min_patch_support,
+    min_prob_margin,
+    center_vs_patch_margin,
+    invalid_value,
+    chunk_size,
+):
+    n_rows = xs0.size
+    h, w = lbl.shape[:2]
+    out_id = np.empty(n_rows, dtype=np.int32)
+    out_prob = np.empty(n_rows, dtype=np.float32)
+    chunks = range(0, n_rows, chunk_size)
+    total = (n_rows + chunk_size - 1) // chunk_size
+    for s in tqdm(chunks, desc=f"assign {column_name}", total=total):
+        e = min(s + chunk_size, n_rows)
+        xs = np.clip(xs0[s:e], 0, w - 1)
+        ys = np.clip(ys0[s:e], 0, h - 1)
+        center_id = lbl[ys, xs].astype(np.int32)
+        center_prob = prob_lut[center_id].astype(np.float32)
+        trust_center = center_id > 0
+        if min_center_prob is not None:
+            trust_center &= center_prob >= float(min_center_prob)
+        best_id = np.where(trust_center, center_id, invalid_value).astype(np.int32)
+        best_prob = np.where(trust_center, center_prob, 0.0).astype(np.float32)
+
+        def _eval_patch(xs_sub, ys_sub):
+            xs_n = xs_sub[:, None] + dx[None, :]
+            ys_n = ys_sub[:, None] + dy[None, :]
+            np.clip(xs_n, 0, w - 1, out=xs_n)
+            np.clip(ys_n, 0, h - 1, out=ys_n)
+            ids = lbl[ys_n, xs_n].astype(np.int32)
+            probs = prob_lut[ids].astype(np.float32)
+            probs_sel = np.where(ids > 0, probs, -np.inf)
+            best_k = np.argmax(probs_sel, axis=1)
+            row = np.arange(ids.shape[0])
+            patch_best_id = ids[row, best_k]
+            patch_best_prob = prob_lut[patch_best_id].astype(np.float32)
+            ok_support = np.ones(ids.shape[0], dtype=bool)
+            if min_patch_support is not None and int(min_patch_support) > 1:
+                support = (ids == patch_best_id[:, None]).sum(axis=1)
+                ok_support = support >= int(min_patch_support)
+            ok_prob = np.ones(ids.shape[0], dtype=bool)
+            if min_patch_prob is not None:
+                ok_prob = patch_best_prob >= float(min_patch_prob)
+            ok_margin = np.ones(ids.shape[0], dtype=bool)
+            if min_prob_margin is not None:
+                finite_mask = np.isfinite(probs_sel)
+                n_finite = finite_mask.sum(axis=1)
+                top2 = np.sort(probs_sel, axis=1)[:, -2:]
+                margin = np.zeros(ids.shape[0], dtype=np.float32)
+                ok_2plus = n_finite >= 2
+                margin[ok_2plus] = top2[ok_2plus, 1] - top2[ok_2plus, 0]
+                ok_margin = margin >= float(min_prob_margin)
+            ok = (
+                ok_support
+                & ok_prob
+                & ok_margin
+                & (patch_best_id > 0)
+                & np.isfinite(patch_best_prob)
+            )
+            return patch_best_id, patch_best_prob, ok
+
+        need_patch = ~trust_center
+        if np.any(need_patch):
+            idxs = np.flatnonzero(need_patch)
+            patch_best_id, patch_best_prob, ok = _eval_patch(
+                xs[need_patch], ys[need_patch]
+            )
+            good_idxs = idxs[ok]
+            best_id[good_idxs] = patch_best_id[ok]
+            best_prob[good_idxs] = patch_best_prob[ok]
+
+        if center_vs_patch_margin is not None:
+            maybe_override = trust_center
+            if np.any(maybe_override):
+                idxs = np.flatnonzero(maybe_override)
+                patch_best_id, patch_best_prob, ok = _eval_patch(
+                    xs[maybe_override], ys[maybe_override]
+                )
+                delta = patch_best_prob - center_prob[maybe_override]
+                ok_override = ok & (delta >= float(center_vs_patch_margin))
+                good_idxs = idxs[ok_override]
+                best_id[good_idxs] = patch_best_id[ok_override]
+                best_prob[good_idxs] = patch_best_prob[ok_override]
+
+        out_id[s:e] = best_id
+        out_prob[s:e] = best_prob
+
+    bead_df[column_name] = out_id
+    bead_df[prob_column_name] = out_prob
+
+
+def assign_beads_labels_with_prob_patch3x3_fallback(
+    bead_df,
+    cycle_labels,
+    min_center_prob=None,
+    min_patch_prob=None,
+    min_patch_support=2,
+    min_prob_margin=None,
+    center_vs_patch_margin=None,
+    invalid_value=0,
+    prob_col_suffix="_prob",
+    chunk_size=200_000,
+):
+    bead_df = bead_df.copy()
+    xs0 = np.rint(bead_df["x"].to_numpy()).astype(np.int32)
+    ys0 = np.rint(bead_df["y"].to_numpy()).astype(np.int32)
+    dx, dy = _patch_sample_offsets()
     for i, cycle_layers in enumerate(cycle_labels):
         for j, layer in enumerate(cycle_layers):
-            lbl = layer["lbl"]
-            prob_lut = layer["prob_lut"]
-            h, w = lbl.shape[:2]
-            out_id = np.empty(n_rows, dtype=np.int32)
-            out_prob = np.empty(n_rows, dtype=np.float32)
-            chunks = range(0, n_rows, chunk_size)
-            total = (n_rows + chunk_size - 1) // chunk_size
-            for s in tqdm(chunks, desc=f"assign cy{i}_{j}", total=total):
-                e = min(s + chunk_size, n_rows)
-                xs = np.clip(xs0[s:e], 0, w - 1)
-                ys = np.clip(ys0[s:e], 0, h - 1)
-                center_id = lbl[ys, xs].astype(np.int32)
-                center_prob = prob_lut[center_id].astype(np.float32)
-                trust_center = center_id > 0
-                if min_center_prob is not None:
-                    trust_center &= center_prob >= float(min_center_prob)
-                best_id = np.where(trust_center, center_id, invalid_value).astype(
-                    np.int32
-                )
-                best_prob = np.where(trust_center, center_prob, 0.0).astype(np.float32)
-
-                def _eval_patch(xs_sub, ys_sub):
-                    xs_n = xs_sub[:, None] + dx[None, :]
-                    ys_n = ys_sub[:, None] + dy[None, :]
-                    np.clip(xs_n, 0, w - 1, out=xs_n)
-                    np.clip(ys_n, 0, h - 1, out=ys_n)
-                    ids = lbl[ys_n, xs_n].astype(np.int32)
-                    probs = prob_lut[ids].astype(np.float32)
-                    probs_sel = np.where(ids > 0, probs, -np.inf)
-                    best_k = np.argmax(probs_sel, axis=1)
-                    row = np.arange(ids.shape[0])
-                    patch_best_id = ids[row, best_k]
-                    patch_best_prob = prob_lut[patch_best_id].astype(np.float32)
-                    ok_support = np.ones(ids.shape[0], dtype=bool)
-                    if min_patch_support is not None and int(min_patch_support) > 1:
-                        support = (ids == patch_best_id[:, None]).sum(axis=1)
-                        ok_support = support >= int(min_patch_support)
-                    ok_prob = np.ones(ids.shape[0], dtype=bool)
-                    if min_patch_prob is not None:
-                        ok_prob = patch_best_prob >= float(min_patch_prob)
-                    ok_margin = np.ones(ids.shape[0], dtype=bool)
-                    if min_prob_margin is not None:
-                        finite_mask = np.isfinite(probs_sel)
-                        n_finite = finite_mask.sum(axis=1)
-                        top2 = np.sort(probs_sel, axis=1)[:, -2:]
-                        margin = np.zeros(ids.shape[0], dtype=np.float32)
-                        ok_2plus = n_finite >= 2
-                        margin[ok_2plus] = top2[ok_2plus, 1] - top2[ok_2plus, 0]
-                        ok_margin = margin >= float(min_prob_margin)
-                    ok = (
-                        ok_support
-                        & ok_prob
-                        & ok_margin
-                        & (patch_best_id > 0)
-                        & np.isfinite(patch_best_prob)
-                    )
-                    return patch_best_id, patch_best_prob, ok
-
-                need_patch = ~trust_center
-                if np.any(need_patch):
-                    idxs = np.flatnonzero(need_patch)
-                    patch_best_id, patch_best_prob, ok = _eval_patch(
-                        xs[need_patch], ys[need_patch]
-                    )
-                    good_idxs = idxs[ok]
-                    best_id[good_idxs] = patch_best_id[ok]
-                    best_prob[good_idxs] = patch_best_prob[ok]
-
-                if center_vs_patch_margin is not None:
-                    maybe_override = trust_center
-                    if np.any(maybe_override):
-                        idxs = np.flatnonzero(maybe_override)
-                        patch_best_id, patch_best_prob, ok = _eval_patch(
-                            xs[maybe_override], ys[maybe_override]
-                        )
-                        delta = patch_best_prob - center_prob[maybe_override]
-                        ok_override = ok & (delta >= float(center_vs_patch_margin))
-                        good_idxs = idxs[ok_override]
-                        best_id[good_idxs] = patch_best_id[ok_override]
-                        best_prob[good_idxs] = patch_best_prob[ok_override]
-
-                out_id[s:e] = best_id
-                out_prob[s:e] = best_prob
-
-            bead_df[f"cy{i}_{j}"] = out_id
-            bead_df[f"cy{i}_{j}{prob_col_suffix}"] = out_prob
+            _assign_one_label_layer(
+                bead_df,
+                layer["lbl"],
+                layer["prob_lut"],
+                xs0,
+                ys0,
+                dx,
+                dy,
+                f"cy{i}_{j}",
+                f"cy{i}_{j}{prob_col_suffix}",
+                min_center_prob,
+                min_patch_prob,
+                min_patch_support,
+                min_prob_margin,
+                center_vs_patch_margin,
+                invalid_value,
+                chunk_size,
+            )
     return bead_df
 
 
@@ -2394,18 +2572,54 @@ def enforce_single_layer_per_cycle(
     return df
 
 
+def is_cycle_color_column(name: str) -> bool:
+    return name.startswith("cy") and name[2:].isdigit()
+
+
+def cycle_color_columns(columns) -> list[str]:
+    return sorted(
+        (name for name in columns if is_cycle_color_column(name)),
+        key=lambda name: int(name[2:]),
+    )
+
+
+def build_bead_export_frame(beads: pd.DataFrame, content: str) -> pd.DataFrame:
+    if content not in ("ready", "comprehensive"):
+        raise ValueError(f"Unknown bead export content: {content}")
+    frame = beads.copy()
+    cycle_cols = [col for col in frame.columns if is_cycle_color_column(col)]
+    ready_cols = [col for col in ("x", "y") if col in frame.columns] + cycle_cols
+    if content == "ready":
+        return frame.loc[:, ready_cols]
+    conf_cols = []
+    for col in cycle_cols:
+        conf = f"{col}_confidence"
+        if conf not in frame.columns:
+            frame[conf] = np.nan
+        conf_cols.append(conf)
+    return frame.loc[:, ready_cols + conf_cols]
+
+
 def resolve_layers_to_cycles(df, num_cycles, num_layers, invalid_value=255):
     final_df = df[["x", "y"]].copy()
     out_cols = [f"cy{i}" for i in range(num_cycles)]
     final_df[out_cols] = np.uint16(invalid_value)
+    for i in range(num_cycles):
+        final_df[f"cy{i}_confidence"] = np.float32(0)
     counts = []
     valid_layer_masks = []
+    layer_probs = []
     for i in range(num_cycles):
         layer_cols = [f"cy{i}_{j}" for j in range(num_layers)]
+        prob_cols = [f"cy{i}_{j}_prob" for j in range(num_layers)]
         labs = df[layer_cols].to_numpy()
         valid = (labs != invalid_value) & (labs > 0)
         valid_layer_masks.append(valid)
         counts.append(valid.sum(axis=1))
+        if all(col in df.columns for col in prob_cols):
+            layer_probs.append(df[prob_cols].to_numpy(dtype=np.float32))
+        else:
+            layer_probs.append(None)
     counts = np.stack(counts, axis=1)
     valid_mask = (counts == 1).all(axis=1)
     if valid_mask.any():
@@ -2413,6 +2627,12 @@ def resolve_layers_to_cycles(df, num_cycles, num_layers, invalid_value=255):
             valid = valid_layer_masks[i]
             layer_idx = valid.argmax(axis=1).astype(np.uint16)
             final_df.loc[valid_mask, f"cy{i}"] = layer_idx[valid_mask]
+            probs = layer_probs[i]
+            if probs is not None:
+                chosen = layer_idx[valid_mask]
+                final_df.loc[valid_mask, f"cy{i}_confidence"] = probs[
+                    valid_mask, chosen
+                ]
     return final_df
 
 
@@ -2521,9 +2741,14 @@ def _build_voronoi_resolved_from_cache(
             surviving &= margins >= ratio
     for cy_key, layers in assigned_layers.items():
         col = np.full(len(pre_ensemble_beads), 255, dtype=np.uint16)
+        confidence = np.zeros(len(pre_ensemble_beads), dtype=np.float32)
         if len(col) > 0:
             col[surviving] = layers[surviving].astype(np.uint16)
+            values = assigned_values.get(cy_key)
+            if values is not None:
+                confidence[surviving] = np.asarray(values, dtype=np.float32)[surviving]
         resolved[cy_key] = col
+        resolved[f"{cy_key}_confidence"] = confidence
     return resolved
 
 
@@ -2537,21 +2762,46 @@ def _merge_with_voronoi_candidates(
         return stardist_beads.copy()
     if voronoi_beads is None or voronoi_beads.empty:
         return stardist_beads.copy()
-    required = {"x", "y", "cy0", "cy1"}
-    if not required.issubset(voronoi_beads.columns):
+    if not {"x", "y"}.issubset(voronoi_beads.columns):
         return stardist_beads.copy()
+    shared = [
+        col
+        for col in cycle_color_columns(stardist_beads.columns)
+        if col in voronoi_beads.columns
+    ]
+    if not shared:
+        return stardist_beads.copy()
+    gate = shared[0]
 
+    confidence_cols = [
+        f"{col}_confidence"
+        for col in shared
+        if f"{col}_confidence" in voronoi_beads.columns
+    ]
     base = _round_xy_for_merge(stardist_beads)
-    other = _round_xy_for_merge(voronoi_beads[["x", "y", "cy0", "cy1"]])
+    other = _round_xy_for_merge(
+        voronoi_beads[["x", "y", *shared, *confidence_cols]]
+    )
+    had_confidence = {col: col in base.columns for col in confidence_cols}
     merged = base.merge(other, on=["x", "y"], suffixes=("", "_other"), how="left")
-    mask_main_255 = merged["cy0"] == 255
-    mask_other_valid = merged["cy0_other"].notna() & (merged["cy0_other"] != 255)
+    mask_main_255 = merged[gate] == 255
+    mask_other_valid = merged[f"{gate}_other"].notna() & (
+        merged[f"{gate}_other"] != 255
+    )
     mask_update = mask_main_255 & mask_other_valid
     if mask_update.any():
-        merged.loc[mask_update, "cy0"] = merged.loc[mask_update, "cy0_other"]
-        merged.loc[mask_update, "cy1"] = merged.loc[mask_update, "cy1_other"]
-    merged = merged.drop(columns=["cy0_other", "cy1_other"], errors="ignore")
-    for col in [c for c in merged.columns if c.startswith("cy")]:
+        for col in shared:
+            merged.loc[mask_update, col] = merged.loc[mask_update, f"{col}_other"]
+    for col in confidence_cols:
+        source = f"{col}_other" if f"{col}_other" in merged.columns else col
+        incoming = merged[source].copy()
+        if not had_confidence[col]:
+            merged[col] = np.nan
+        if mask_update.any():
+            merged.loc[mask_update, col] = incoming.loc[mask_update]
+    drop_cols = [col for col in merged.columns if col.endswith("_other")]
+    merged = merged.drop(columns=drop_cols, errors="ignore")
+    for col in [c for c in merged.columns if is_cycle_color_column(c)]:
         merged[col] = (
             pd.to_numeric(merged[col], errors="coerce").fillna(255).astype(np.uint16)
         )
@@ -2679,11 +2929,8 @@ def _compute_voronoi_ensemble_cache(
 
     raw_cols: Dict[str, np.ndarray] = {}
     col_names: list[str] = []
-    for ci, (cycle, md) in enumerate(zip(cycles, metadata_list)):
-        h = min(int(max_size), cycle.shape[-2])
-        w = min(int(max_size), cycle.shape[-1])
-        v = vor[:h, :w]
-        rf = v.ravel()
+    readers = [_cycle_plane_reader(cycle, max_size) for cycle in cycles]
+    for ci, (reader, md) in enumerate(zip(readers, metadata_list)):
         flors_layers = md.flors_layers
         if flors_layers is None or len(flors_layers) == 0:
             raise ValueError(
@@ -2692,8 +2939,12 @@ def _compute_voronoi_ensemble_cache(
         for li, ch_idx in enumerate(flors_layers):
             col = f"cy{ci}_{li}"
             col_names.append(col)
-            img = cycle[ch_idx, :h, :w].astype(np.float32)
-            raw_cols[col] = _median_per_region(img.ravel(), rf, n_beads)
+            plane = reader(ch_idx)
+            height, width = plane.shape[:2]
+            region = vor[:height, :width]
+            values = np.asarray(plane, dtype=np.float32)
+            raw_cols[col] = _median_per_region(values.ravel(), region.ravel(), n_beads)
+            del plane, values
             done_units += 1
             if progress_units_callback:
                 progress_units_callback("voronoi_cache", done_units, total_units)
@@ -2832,45 +3083,41 @@ def _process_beads_notebook_stardist(
         return None
 
     update_progress(30, "Getting activation regions from cycles")
-    tif_metadata = [f.metadata for _, f in tifs]
-    tif_images = [np.ascontiguousarray(img)[:, :max_size, :max_size] for img, _ in tifs]
-    for i, md in enumerate(tif_metadata):
+    sources = [_split_cycle_input(item) for item in tifs]
+    tif_metadata = []
+    plane_readers = []
+    for image, file_item in sources:
+        md = file_item.metadata
         assert isinstance(md, MetaData)
+        n_channels = _stack_channel_count(image, file_item)
         md.flors_layers = [
-            j for j in range(len(tif_images[i])) if j > int(md.reference_channel)
+            j for j in range(n_channels) if j > int(md.reference_channel)
         ]
+        tif_metadata.append(md)
+        plane_readers.append(_plane_reader(image, file_item, max_size))
     num_cycles = len(tif_metadata)
     num_layers = _validate_fluorescence_layers(tif_metadata)
-    cycle_labels_kwargs = {
+    label_kwargs = {
         "block_size": stardist_block_size,
         "prob_thresh": stardist_prob_thresh,
         "nms_thresh": stardist_nms_thresh,
         "n_tiles": stardist_n_tiles_value,
+        "progress_callback": activation_regions_progress_message,
     }
     if progress_units_callback:
-        cycle_labels_kwargs["progress_units_callback"] = progress_units_callback
-    cycle_labels_kwargs["progress_callback"] = activation_regions_progress_message
-    cycle_labels = get_labels_from_cycles_with_prob(
-        tif_images,
+        label_kwargs["progress_units_callback"] = progress_units_callback
+    bead_df = label_and_assign_fluorescence(
+        bead_df,
+        plane_readers,
         tif_metadata,
         max_size,
         custom_model,
-        **cycle_labels_kwargs,
+        **label_kwargs,
     )
     if not is_running():
         return None
 
     update_progress(60, "Assigning beads labels")
-    bead_df = assign_beads_labels_with_prob_patch3x3_fallback(
-        bead_df,
-        cycle_labels,
-        invalid_value=0,
-        min_patch_prob=None,
-        center_vs_patch_margin=0.01,
-        min_center_prob=0.35,
-        min_patch_support=21,
-        min_prob_margin=0,
-    )
     bead_df = enforce_single_layer_per_cycle(
         bead_df,
         num_cycles=num_cycles,
@@ -2891,7 +3138,7 @@ def _process_beads_notebook_stardist(
     update_progress(76, "Voronoi median: building ensemble cache")
     ensemble_cache_kwargs = {
         "bead_df": pre_ensemble_beads,
-        "cycles": tif_images,
+        "cycles": plane_readers,
         "metadata_list": tif_metadata,
         "max_size": max_size,
         "min_assigned_value": DEFAULT_VORONOI_MIN_ASSIGNED_VALUE,
@@ -2928,9 +3175,6 @@ def _process_beads_notebook_stardist(
         ratio=ratio_applied,
     )
 
-    cycles = {}
-    for i in range(len(tifs)):
-        cycles[f"cy{i}"] = tifs[i][0]
     labeled_image = np.zeros(bf.shape, dtype=np.uint16)
     return {
         "beads": results_df,
@@ -2939,7 +3183,7 @@ def _process_beads_notebook_stardist(
         "ensemble_cache": ensemble_cache,
         "ensemble_sweep_stats": ensemble_sweep_stats,
         "ensemble_ratio_applied": ratio_applied,
-        "cycles": cycles,
+        "cycles": {},
         "labeled_image": labeled_image,
     }
 
@@ -3676,6 +3920,10 @@ def process_beads(
                 json.dump(trace_payload, trace_file, indent=2)
         except Exception:
             pass
+        try:
+            archive_process_trace(trace_payload)
+        except Exception:
+            pass
 
     def update_progress(value, message):
         record_event(value, message)
@@ -3865,10 +4113,20 @@ def get_error(bead_df: pd.DataFrame, protein_profile_df: pd.DataFrame = None) ->
                 "Please install it using 'pip install scikit-learn'"
             )
 
+        cycle_cols = cycle_color_columns(bead_df.columns)
+        if not cycle_cols:
+            return {
+                "invalid_count": 0,
+                "filtered_count": 0,
+                "mean_beads_per_protein": 0.0,
+                "invalid_error_percentage": 0.0,
+            }
+
         # Identify and count filtered beads first, then remove them for clustering
-        filter_mask = (bead_df["cy0"] >= 254) | (bead_df["cy1"] >= 254)
+        cycle_values = bead_df.loc[:, cycle_cols].to_numpy()
+        filter_mask = (cycle_values >= 254).any(axis=1)
         filtered_count = int(filter_mask.sum())
-        remaining_beads_df = bead_df[~filter_mask]
+        remaining_beads_df = bead_df.loc[~filter_mask]
 
         if remaining_beads_df.empty:
             return {
@@ -3878,9 +4136,8 @@ def get_error(bead_df: pd.DataFrame, protein_profile_df: pd.DataFrame = None) ->
                 "invalid_error_percentage": 0.0,
             }
 
-        # Count occurrences of each unique (cy0, cy1) bead type
         counts_df = (
-            remaining_beads_df.groupby(["cy0", "cy1"]).size().reset_index(name="count")
+            remaining_beads_df.groupby(cycle_cols).size().reset_index(name="count")
         )
         counts_array = counts_df["count"].values.reshape(-1, 1)
 

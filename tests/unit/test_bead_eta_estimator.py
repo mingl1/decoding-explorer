@@ -163,7 +163,7 @@ def test_stardist_walkthrough_produces_monotonic_progress(tmp_path):
     assert max(progresses) <= 99
 
 
-def test_stardist_total_eta_increases_after_set_workload_by_activation_prior():
+def test_stardist_total_eta_increases_after_set_workload_by_channel_scaled_priors():
     t0 = 6000.0
     channels = 7
     max_size = 10000
@@ -191,10 +191,39 @@ def test_stardist_total_eta_increases_after_set_workload_by_activation_prior():
     total_after = est_after._smoothed_total_eta
 
     expected_delta = (
-        channels * STARDIST_PRIORS_PER_PIXEL_SQ["activation_regions"] * (max_size**2)
+        channels
+        * (
+            STARDIST_PRIORS_PER_PIXEL_SQ["activation_regions"]
+            + STARDIST_PRIORS_PER_PIXEL_SQ["voronoi_cache"]
+        )
+        * (max_size ** 2)
     )
     observed_delta = float(total_after) - float(total_before)
     assert observed_delta == pytest.approx(expected_delta, rel=0.12)
+
+
+def test_stardist_voronoi_cache_expected_seconds_scale_with_channels():
+    max_size = 10000
+    est_2 = BeadEtaEstimator(mode="stardist")
+    est_2.set_workload(total_channels=2, max_size_pixels=max_size)
+    est_16 = BeadEtaEstimator(mode="stardist")
+    est_16.set_workload(total_channels=16, max_size_pixels=max_size)
+    seconds_2 = est_2._expected_seconds["voronoi_cache"]
+    seconds_16 = est_16._expected_seconds["voronoi_cache"]
+    pixels_sq = float(max_size) * float(max_size)
+    assert seconds_2 == pytest.approx(
+        STARDIST_PRIORS_PER_PIXEL_SQ["voronoi_cache"] * pixels_sq * 2
+    )
+    assert seconds_16 == pytest.approx(seconds_2 * (16 / 2))
+    assert est_16._expected_seconds["voronoi_sweep"] == pytest.approx(
+        est_2._expected_seconds["voronoi_sweep"]
+    )
+    assert est_16._expected_seconds["voronoi_apply"] == pytest.approx(
+        est_2._expected_seconds["voronoi_apply"]
+    )
+    assert est_16._expected_seconds["activation_regions"] == pytest.approx(
+        STARDIST_PRIORS_PER_PIXEL_SQ["activation_regions"] * pixels_sq * 16
+    )
 
 
 def test_stardist_finish_failure_does_not_persist_profile(tmp_path):

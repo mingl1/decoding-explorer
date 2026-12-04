@@ -208,7 +208,10 @@ class BeadEtaEstimator:
         out: Dict[str, float] = {}
         for stage in self._stage_order:
             prior = self._priors.get(stage, 0.0)
-            if stage == "activation_regions" and self.mode == "stardist":
+            if (
+                stage in ("activation_regions", "voronoi_cache")
+                and self.mode == "stardist"
+            ):
                 if not include_activation:
                     out[stage] = 0.0
                     continue
@@ -241,7 +244,10 @@ class BeadEtaEstimator:
         for stage, elapsed in self._stage_elapsed_observed.items():
             if elapsed <= 0:
                 continue
-            if stage == "activation_regions" and self.mode == "stardist":
+            if (
+                stage in ("activation_regions", "voronoi_cache")
+                and self.mode == "stardist"
+            ):
                 channels = max(self._total_channels or 1, 1)
                 out[stage] = elapsed / (pixels_sq * channels)
             else:

@@ -153,13 +153,45 @@ def test_process_beads_uses_notebook_stardist_path(monkeypatch):
     monkeypatch.setattr(image_processing, "get_excel", fail_get_excel)
     monkeypatch.setattr(image_processing, "beadfinding", fake_beadfinding)
     monkeypatch.setattr(image_processing, "load_custom_model", fake_load_custom_model)
+    def fake_label_and_assign(
+        bead_df,
+        plane_readers,
+        metadata_list,
+        max_size,
+        model,
+        block_size=700,
+        prob_thresh=0.1,
+        n_tiles=1,
+        nms_thresh=0.1,
+        progress_units_callback=None,
+        progress_callback=None,
+        **kwargs,
+    ):
+        label_kwargs = {
+            "block_size": block_size,
+            "prob_thresh": prob_thresh,
+            "n_tiles": n_tiles,
+            "nms_thresh": nms_thresh,
+            "progress_callback": progress_callback,
+        }
+        if (
+            "progress_units_callback"
+            in fake_get_labels_from_cycles_with_prob.__code__.co_varnames
+        ):
+            label_kwargs["progress_units_callback"] = progress_units_callback
+        fake_get_labels_from_cycles_with_prob(
+            plane_readers,
+            metadata_list,
+            max_size,
+            model,
+            **label_kwargs,
+        )
+        return fake_assign(bead_df, None)
+
     monkeypatch.setattr(
         image_processing,
-        "get_labels_from_cycles_with_prob",
-        fake_get_labels_from_cycles_with_prob,
-    )
-    monkeypatch.setattr(
-        image_processing, "assign_beads_labels_with_prob_patch3x3_fallback", fake_assign
+        "label_and_assign_fluorescence",
+        fake_label_and_assign,
     )
     monkeypatch.setattr(
         image_processing, "enforce_single_layer_per_cycle", fake_enforce
@@ -203,7 +235,7 @@ def test_process_beads_uses_notebook_stardist_path(monkeypatch):
     assert calls["cache"]["min_assigned_value"] == 0.1
     assert calls["sweep"] == {"start": 1.0, "end": 1.5, "step": 0.05}
     assert calls["applied_ratio"] == 1.0
-    assert set(results["cycles"].keys()) == {"cy0", "cy1"}
+    assert results["cycles"] == {}
     assert calls["beadfinding"]["num_tiles"] == 10
     assert calls["beadfinding"]["px_overlap"] == 100
     assert calls["beadfinding"]["workers"] == 10
@@ -478,13 +510,45 @@ def test_process_beads_stardist_bead_centers_uses_stardist_detector(monkeypatch)
         "_detect_bead_centers_with_stardist",
         fake_detect_bead_centers_with_stardist,
     )
+    def fake_label_and_assign(
+        bead_df,
+        plane_readers,
+        metadata_list,
+        max_size,
+        model,
+        block_size=700,
+        prob_thresh=0.1,
+        n_tiles=1,
+        nms_thresh=0.1,
+        progress_units_callback=None,
+        progress_callback=None,
+        **kwargs,
+    ):
+        label_kwargs = {
+            "block_size": block_size,
+            "prob_thresh": prob_thresh,
+            "n_tiles": n_tiles,
+            "nms_thresh": nms_thresh,
+            "progress_callback": progress_callback,
+        }
+        if (
+            "progress_units_callback"
+            in fake_get_labels_from_cycles_with_prob.__code__.co_varnames
+        ):
+            label_kwargs["progress_units_callback"] = progress_units_callback
+        fake_get_labels_from_cycles_with_prob(
+            plane_readers,
+            metadata_list,
+            max_size,
+            model,
+            **label_kwargs,
+        )
+        return fake_assign(bead_df, None)
+
     monkeypatch.setattr(
         image_processing,
-        "get_labels_from_cycles_with_prob",
-        fake_get_labels_from_cycles_with_prob,
-    )
-    monkeypatch.setattr(
-        image_processing, "assign_beads_labels_with_prob_patch3x3_fallback", fake_assign
+        "label_and_assign_fluorescence",
+        fake_label_and_assign,
     )
     monkeypatch.setattr(
         image_processing, "enforce_single_layer_per_cycle", fake_enforce
@@ -635,13 +699,45 @@ def test_process_beads_stardist_forwards_progress_units_callback(monkeypatch):
 
     monkeypatch.setattr(image_processing, "beadfinding", fake_beadfinding)
     monkeypatch.setattr(image_processing, "load_custom_model", fake_load_custom_model)
+    def fake_label_and_assign(
+        bead_df,
+        plane_readers,
+        metadata_list,
+        max_size,
+        model,
+        block_size=700,
+        prob_thresh=0.1,
+        n_tiles=1,
+        nms_thresh=0.1,
+        progress_units_callback=None,
+        progress_callback=None,
+        **kwargs,
+    ):
+        label_kwargs = {
+            "block_size": block_size,
+            "prob_thresh": prob_thresh,
+            "n_tiles": n_tiles,
+            "nms_thresh": nms_thresh,
+            "progress_callback": progress_callback,
+        }
+        if (
+            "progress_units_callback"
+            in fake_get_labels_from_cycles_with_prob.__code__.co_varnames
+        ):
+            label_kwargs["progress_units_callback"] = progress_units_callback
+        fake_get_labels_from_cycles_with_prob(
+            plane_readers,
+            metadata_list,
+            max_size,
+            model,
+            **label_kwargs,
+        )
+        return fake_assign(bead_df, None)
+
     monkeypatch.setattr(
         image_processing,
-        "get_labels_from_cycles_with_prob",
-        fake_get_labels_from_cycles_with_prob,
-    )
-    monkeypatch.setattr(
-        image_processing, "assign_beads_labels_with_prob_patch3x3_fallback", fake_assign
+        "label_and_assign_fluorescence",
+        fake_label_and_assign,
     )
     monkeypatch.setattr(
         image_processing, "enforce_single_layer_per_cycle", fake_enforce
@@ -785,13 +881,45 @@ def test_process_beads_stardist_uses_stricter_prob_thresh_for_large_images(monke
 
     monkeypatch.setattr(image_processing, "beadfinding", fake_beadfinding)
     monkeypatch.setattr(image_processing, "load_custom_model", fake_load_custom_model)
+    def fake_label_and_assign(
+        bead_df,
+        plane_readers,
+        metadata_list,
+        max_size,
+        model,
+        block_size=700,
+        prob_thresh=0.1,
+        n_tiles=1,
+        nms_thresh=0.1,
+        progress_units_callback=None,
+        progress_callback=None,
+        **kwargs,
+    ):
+        label_kwargs = {
+            "block_size": block_size,
+            "prob_thresh": prob_thresh,
+            "n_tiles": n_tiles,
+            "nms_thresh": nms_thresh,
+            "progress_callback": progress_callback,
+        }
+        if (
+            "progress_units_callback"
+            in fake_get_labels_from_cycles_with_prob.__code__.co_varnames
+        ):
+            label_kwargs["progress_units_callback"] = progress_units_callback
+        fake_get_labels_from_cycles_with_prob(
+            plane_readers,
+            metadata_list,
+            max_size,
+            model,
+            **label_kwargs,
+        )
+        return fake_assign(bead_df, None)
+
     monkeypatch.setattr(
         image_processing,
-        "get_labels_from_cycles_with_prob",
-        fake_get_labels_from_cycles_with_prob,
-    )
-    monkeypatch.setattr(
-        image_processing, "assign_beads_labels_with_prob_patch3x3_fallback", fake_assign
+        "label_and_assign_fluorescence",
+        fake_label_and_assign,
     )
     monkeypatch.setattr(
         image_processing, "enforce_single_layer_per_cycle", fake_enforce

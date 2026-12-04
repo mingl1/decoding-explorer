@@ -79,12 +79,20 @@ def test_predict_instances_dense_split_emits_tile_progress():
     events = []
 
     out_labels, out_details, completed_tiles, expected_tiles = (
-        image_processing._predict_instances_with_generator(
+        image_processing._predict_instances_dense_then_nms(
             model=model,
             img=np.zeros((8, 8), dtype=np.float32),
-            n_tiles=2,
+            prob_thresh=None,
+            nms_thresh=None,
+            resolved_tiles=(2, 2),
+            expected_tiles=4,
+            scale=None,
             progress_units_callback=lambda s, d, t: events.append((s, d, t)),
             progress_stage="activation_regions",
+            progress_done_offset=0,
+            progress_total_units=None,
+            progress_message_callback=None,
+            nms_message=None,
         )
     )
 
@@ -102,10 +110,18 @@ def test_predict_instances_dense_split_emits_nms_message():
     model = FakeStarDistModel(instances_outputs=[(labels, details)])
     messages = []
 
-    image_processing._predict_instances_with_generator(
+    image_processing._predict_instances_dense_then_nms(
         model=model,
         img=np.zeros((8, 8), dtype=np.float32),
-        n_tiles=2,
+        prob_thresh=None,
+        nms_thresh=None,
+        resolved_tiles=(2, 2),
+        expected_tiles=4,
+        scale=None,
+        progress_units_callback=None,
+        progress_stage=None,
+        progress_done_offset=0,
+        progress_total_units=None,
         progress_message_callback=messages.append,
         nms_message="Running NMS",
     )
@@ -118,11 +134,20 @@ def test_predict_instances_dense_split_forwards_scale_and_rescales_input():
     details = {"prob": np.array([0.9, 0.7], dtype=np.float32)}
     model = FakeStarDistModel(instances_outputs=[(labels, details)])
 
-    image_processing._predict_instances_with_generator(
+    image_processing._predict_instances_dense_then_nms(
         model=model,
         img=np.zeros((8, 8), dtype=np.float32),
-        n_tiles=1,
+        prob_thresh=None,
+        nms_thresh=None,
+        resolved_tiles=(1, 1),
+        expected_tiles=1,
         scale=2,
+        progress_units_callback=None,
+        progress_stage=None,
+        progress_done_offset=0,
+        progress_total_units=None,
+        progress_message_callback=None,
+        nms_message=None,
     )
 
     assert model.predict_calls[0]["img_shape"] == (16, 16)
@@ -130,11 +155,10 @@ def test_predict_instances_dense_split_forwards_scale_and_rescales_input():
     assert model.instances_calls[0]["scale"] == {"Y": 2.0, "X": 2.0}
 
 
-def test_predict_instances_falls_back_to_sparse_generator_on_memory_error():
+def test_predict_instances_with_generator_uses_sparse_generator():
     labels = np.array([[0, 1], [1, 2]], dtype=np.int32)
     details = {"prob": np.array([0.9, 0.7], dtype=np.float32)}
     model = FakeStarDistModel(
-        raise_on_predict=True,
         fallback_sequences=[["predict", "tile", "tile", "nms", (labels, details)]],
     )
     events = []
@@ -158,15 +182,16 @@ def test_predict_instances_falls_back_to_sparse_generator_on_memory_error():
     assert np.allclose(out_details["prob"], details["prob"])
     assert events[-1] == ("activation_regions", 4, 4)
     assert messages == ["Running NMS"]
+    assert model.predict_calls == []
 
 
 def test_get_labels_from_cycles_with_prob_extracts_probabilities():
     lbl1 = np.array([[0, 1], [2, 0]], dtype=np.int32)
     lbl2 = np.array([[0, 1], [1, 0]], dtype=np.int32)
     model = FakeStarDistModel(
-        instances_outputs=[
-            (lbl1, {"prob": np.array([0.9, 0.6], dtype=np.float32)}),
-            (lbl2, {"prob": np.array([0.8], dtype=np.float32)}),
+        fallback_sequences=[
+            [(lbl1, {"prob": np.array([0.9, 0.6], dtype=np.float32)})],
+            [(lbl2, {"prob": np.array([0.8], dtype=np.float32)})],
         ]
     )
     cycle = np.zeros((3, 6, 6), dtype=np.uint16)
@@ -195,9 +220,9 @@ def test_get_labels_from_cycles_with_prob_extracts_probabilities():
 def test_get_labels_from_cycles_with_prob_emits_channel_messages_without_nms_text():
     lbl = np.array([[0, 1], [1, 0]], dtype=np.int32)
     model = FakeStarDistModel(
-        instances_outputs=[
-            (lbl, {"prob": np.array([0.7], dtype=np.float32)}),
-            (lbl, {"prob": np.array([0.8], dtype=np.float32)}),
+        fallback_sequences=[
+            [(lbl, {"prob": np.array([0.7], dtype=np.float32)})],
+            [(lbl, {"prob": np.array([0.8], dtype=np.float32)})],
         ]
     )
     cycle = np.zeros((3, 6, 6), dtype=np.uint16)

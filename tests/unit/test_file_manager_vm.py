@@ -1042,3 +1042,37 @@ class TestFileManagerVM:
         detection_updates = [x for x in emitted if "Initial bead detection..." in x[1]]
         assert len(detection_updates) >= 1
         assert len(detection_updates) <= 3
+
+    def test_inspect_beads_loads_cycle_files_when_result_cycles_are_empty(
+        self, mock_file_manager_vm, tmp_tiff_path
+    ):
+        vm = mock_file_manager_vm
+        ref = FileItem(path=tmp_tiff_path("inspect_ref.tif"), status=FileStatus.BEADS_GENERATED)
+        ref.metadata.max_size = 32
+        ref.metadata.reference_channel = 0
+        ref.beads = pd.DataFrame({"x": [1.0], "y": [2.0], "cy0": [0]})
+        ref.cycles = {}
+        other = FileItem(path=tmp_tiff_path("inspect_cy1.tif"), status=FileStatus.RAW)
+        ref.cycle_files = {0: ref, 1: other}
+        vm.files[ref.path] = ref
+        vm.files[other.path] = other
+        loaded = np.zeros((3, 8, 8), dtype=np.uint16)
+        loaded[0, 0, 0] = 4
+        loaded[1, 0, 0] = 5
+        seen = {}
+
+        def capture(*args):
+            seen["args"] = args
+
+        vm.inspect_beads_signal.connect(capture)
+        with patch(
+            "viewmodel.file_manager_vm.load_and_constrain_image", return_value=loaded
+        ) as mocked:
+            vm.inspect_beads(ref, pd.DataFrame())
+
+        assert mocked.call_count == 2
+        bright_fields, beads, flour_cycles = seen["args"][:3]
+        assert list(bright_fields) == ["cy0", "cy1"]
+        assert bright_fields["cy0"][0, 0] == 4
+        assert flour_cycles["cy0"][0, 0, 0] == 5
+        assert ref.cycles == {}

@@ -81,7 +81,13 @@ def test_enforce_then_resolve_layers():
     resolved = resolve_layers_to_cycles(enforced, num_cycles=2, num_layers=4)
     assert resolved.loc[0, "cy0"] == 1
     assert resolved.loc[0, "cy1"] == 2
+    assert resolved.loc[0, "cy0_confidence"] == np.float32(0.9)
+    assert resolved.loc[0, "cy1_confidence"] == np.float32(0.7)
     assert resolved.loc[1, "cy0"] == 255
     assert resolved.loc[1, "cy1"] == 255
+    assert resolved.loc[1, "cy0_confidence"] == 0
+    assert resolved.loc[1, "cy1_confidence"] == 0
     assert resolved.loc[2, "cy0"] == 3
     assert resolved.loc[2, "cy1"] == 0
+    assert resolved.loc[2, "cy0_confidence"] == np.float32(0.9)
+    assert resolved.loc[2, "cy1_confidence"] == np.float32(0.9)
