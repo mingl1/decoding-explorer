@@ -27,9 +27,17 @@ jobs:
             $pointers | ForEach-Object { Write-Host "LFS pointer: $($_.FullName)" }
             throw "Checkout left Git LFS pointer files under assets/. PyInstaller would bundle those instead of the real files."
           }
-          $svg = Get-Content -Raw -Path assets\upload.svg
-          if ($svg -notmatch '<svg') {
-            throw "assets/upload.svg is not an SVG document."
+          $svgs = Get-ChildItem -Recurse -File -Filter *.svg | Where-Object {
+            $_.FullName -notmatch '\\(\.git|dist|build|\.venv)\\'
+          }
+          if (-not $svgs) {
+            throw "No SVG files found to package."
+          }
+          foreach ($svg in $svgs) {
+            $text = Get-Content -Raw -Path $svg.FullName
+            if ($text -match 'git-lfs.github.com/spec/v1' -or $text -notmatch '<svg') {
+              throw "SVG is not a real SVG document: $($svg.FullName)"
+            }
           }
 
       - name: Install uv
