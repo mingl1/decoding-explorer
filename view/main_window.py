@@ -481,6 +481,19 @@ class MainWindow(QMainWindow):
             )
         return beads
 
+    def _crop_call_table(self, reference_item: FileItem, frame):
+        if not isinstance(frame, pd.DataFrame) or frame.empty:
+            return None
+        if "x" not in frame.columns or "y" not in frame.columns:
+            return None
+        if getattr(reference_item, "bead_crop_rois", None) is not None:
+            frame = filter_beads_by_rois(
+                frame,
+                reference_item.bead_crop_rois,
+                getattr(reference_item, "bead_crop_mode", "include"),
+            )
+        return frame
+
 
     def recompute_ensemble_sweep(self, start: float, end: float, step: float):
         reference_item = self.vm.reference_item
@@ -639,6 +652,12 @@ class MainWindow(QMainWindow):
                 beads.to_excel(output_path, index=False)
             else:
                 beads.to_csv(output_path, index=False)
+            image_processing.write_bead_call_tables(
+                folder,
+                self._crop_call_table(reference_item, reference_item.stardist_calls),
+                self._crop_call_table(reference_item, reference_item.voronoi_calls),
+                beads_format,
+            )
 
         if len(selected_tiff_files) == 0:
             self.on_export_complete()
@@ -761,6 +780,7 @@ class MainWindow(QMainWindow):
             self.show_error("Assign at least one cycle besides the reference.")
             return
 
+        self._pending_auto_accept_ncc = self._alignment_auto_accept_ncc()
         if self.metadata_view.apply_shading_checkbox.isChecked():
             self.progress_bar.setVisible(True)
             self.status_label.setVisible(True)
@@ -782,7 +802,14 @@ class MainWindow(QMainWindow):
             self.cancel_button.setVisible(True)
             self.cancel_button.clicked.disconnect()
             self.cancel_button.clicked.connect(self.cancel_alignment)
-            self.vm.align_channels(selected_files)
+            self.vm.align_channels(
+                selected_files, auto_accept_ncc=self._pending_auto_accept_ncc
+            )
+
+    def _alignment_auto_accept_ncc(self):
+        if not self.metadata_view.auto_accept_alignment_checkbox.isChecked():
+            return None
+        return float(self.metadata_view.auto_accept_ncc_input.value())
 
     def cancel_shading(self):
         self.vm.cancel_shading()
@@ -804,6 +831,8 @@ class MainWindow(QMainWindow):
         stardist_n_tiles = stardist_settings["n_tiles"]
         use_stardist_bead_centers = stardist_settings["use_stardist_bead_centers"]
         area_multiplier = stardist_settings["area_multiplier"]
+        min_cell_probability = stardist_settings["min_cell_probability"]
+        voronoi_min_intensity = stardist_settings["voronoi_min_intensity"]
         ensemble_ratio_start = image_processing.DEFAULT_ENSEMBLE_RATIO_START
         ensemble_ratio_end = image_processing.DEFAULT_ENSEMBLE_RATIO_END
         ensemble_ratio_step = image_processing.DEFAULT_ENSEMBLE_RATIO_STEP
@@ -821,6 +850,8 @@ class MainWindow(QMainWindow):
             stardist_n_tiles=stardist_n_tiles,
             use_stardist_bead_centers=use_stardist_bead_centers,
             area_multiplier=area_multiplier,
+            min_cell_probability=min_cell_probability,
+            voronoi_min_intensity=voronoi_min_intensity,
             ensemble_ratio_start=ensemble_ratio_start,
             ensemble_ratio_end=ensemble_ratio_end,
             ensemble_ratio_step=ensemble_ratio_step,
@@ -1261,7 +1292,10 @@ class MainWindow(QMainWindow):
     def on_shading_complete(self, updated_files):
         self.cancel_button.clicked.disconnect()
         self.cancel_button.clicked.connect(self.cancel_alignment)
-        self.vm.align_channels(self.vm.selected_files)
+        self.vm.align_channels(
+            self.vm.selected_files,
+            auto_accept_ncc=getattr(self, "_pending_auto_accept_ncc", None),
+        )
 
     def cancel_alignment(self):
         self.vm.cancel_alignment()
@@ -1302,7 +1336,7 @@ class MainWindow(QMainWindow):
         pass
 
     def _setup_main_window(self):
-        self.setWindowTitle("Decoding-Explorer")
+        self.setWindowTitle("MIST Decoding 3.0")
         if sys.platform == "win32":
             self.setWindowFlags(Qt.WindowType.FramelessWindowHint)
         self.resize(1280, 800)
@@ -1469,7 +1503,7 @@ class MenuBarUI(QMenuBar):
 
             self.setCornerWidget(self.controls_widget, Qt.Corner.TopRightCorner)
 
-            title = "Decoding-Explorer"
+            title = "MIST Decoding 3.0"
             self.title_widget = QWidget()
             self.title_layout = QHBoxLayout(self.title_widget)
             self.title_layout.setContentsMargins(10, 0, 0, 0)

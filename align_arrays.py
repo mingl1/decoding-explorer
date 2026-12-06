@@ -88,6 +88,30 @@ def _snapshot_tiles(results):
     return tiles
 
 
+def alignment_meets_auto_accept(cycle_min_ncc, threshold, expected_count) -> bool:
+    """True when every aligned cycle's lowest tile score is at least the threshold."""
+    if threshold is None or expected_count <= 0:
+        return False
+    if not isinstance(cycle_min_ncc, list) or len(cycle_min_ncc) != expected_count:
+        return False
+    try:
+        limit = float(threshold)
+        return all(float(score) >= limit for score in cycle_min_ncc)
+    except (TypeError, ValueError):
+        return False
+
+
+def lowest_tile_ncc(tile_results) -> float:
+    scores = []
+    for result in tile_results:
+        if result is None or len(result) < 7:
+            continue
+        scores.append(float(result[-1]))
+    if not scores:
+        return 0.0
+    return min(scores)
+
+
 def tile_alignment_spec(
     results,
     canvas_size: int,
@@ -441,6 +465,7 @@ class Register(QThread):
         total = 0
         aligned_tifs = []
         self.tile_alignments = []
+        self.cycle_min_ncc = []
         for i, bf in enumerate(alignment_layers):
             if self._handle_cancel():
                 return
@@ -498,6 +523,7 @@ class Register(QThread):
                     reference_shape=np.shape(reference_bf),
                 )
             )
+            self.cycle_min_ncc.append(lowest_tile_ncc(aligned_outputs[i]))
         # insert reference_bf
 
         self.alignment_complete.emit(aligned_tifs)

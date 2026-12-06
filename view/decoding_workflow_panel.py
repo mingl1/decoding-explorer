@@ -5,6 +5,7 @@ import pandas as pd
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QCheckBox,
+    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QFrame,
@@ -247,6 +248,24 @@ class DecodingWorkflowPanel(QWidget):
         )
         self.area_multiplier_input = QLineEdit("1.8")
         self.area_multiplier_input.setAlignment(Qt.AlignmentFlag.AlignLeft)
+        self.stardist_min_probability_input = QDoubleSpinBox()
+        self.stardist_min_probability_input.setRange(0.0, 1.0)
+        self.stardist_min_probability_input.setDecimals(3)
+        self.stardist_min_probability_input.setSingleStep(0.01)
+        self.stardist_min_probability_input.setValue(0.0)
+        self.stardist_min_probability_input.setToolTip(
+            "Blank a StarDist color when the highest channel probability is below this value. "
+            "0 keeps a color whenever any channel is above 0. The probability is still saved."
+        )
+        self.voronoi_min_intensity_input = QDoubleSpinBox()
+        self.voronoi_min_intensity_input.setRange(0.0, 1_000_000.0)
+        self.voronoi_min_intensity_input.setDecimals(1)
+        self.voronoi_min_intensity_input.setSingleStep(1.0)
+        self.voronoi_min_intensity_input.setValue(0.0)
+        self.voronoi_min_intensity_input.setToolTip(
+            "Blank a Voronoi color when the winning raw median intensity is below this value. "
+            "0 keeps a color whenever any channel has intensity. The margin is still saved."
+        )
 
         self.upload_protein_key_btn = QPushButton("Upload Protein Key (optional)")
         self.upload_protein_key_btn.clicked.connect(self.upload_protein_key_files)
@@ -389,6 +408,37 @@ class DecodingWorkflowPanel(QWidget):
         self.apply_shading_checkbox = QCheckBox("Apply shading correction")
         self.apply_shading_checkbox.setChecked(True)
         self.form_layout.addRow(self.apply_shading_checkbox)
+
+        self.auto_accept_alignment_checkbox = QCheckBox(
+            "Auto accept if all cycles above"
+        )
+        self.auto_accept_alignment_checkbox.setChecked(False)
+        self.auto_accept_alignment_checkbox.setToolTip(
+            "Skip the alignment preview when every cycle's lowest tile score "
+            "is at least this value. If any cycle is lower, the preview still opens."
+        )
+        self.auto_accept_ncc_input = QDoubleSpinBox()
+        self.auto_accept_ncc_input.setRange(0.0, 1.0)
+        self.auto_accept_ncc_input.setDecimals(2)
+        self.auto_accept_ncc_input.setSingleStep(0.05)
+        self.auto_accept_ncc_input.setValue(0.70)
+        self.auto_accept_ncc_input.setFixedWidth(70)
+        self.auto_accept_ncc_input.setEnabled(False)
+        self.auto_accept_ncc_input.setToolTip(
+            "Lowest tile score required for every aligned cycle."
+        )
+        self.auto_accept_alignment_checkbox.toggled.connect(
+            self.auto_accept_ncc_input.setEnabled
+        )
+        auto_accept_row = QWidget()
+        auto_accept_layout = QHBoxLayout()
+        auto_accept_layout.setContentsMargins(0, 0, 0, 0)
+        auto_accept_layout.setSpacing(6)
+        auto_accept_layout.addWidget(self.auto_accept_alignment_checkbox)
+        auto_accept_layout.addWidget(self.auto_accept_ncc_input)
+        auto_accept_layout.addStretch(1)
+        auto_accept_row.setLayout(auto_accept_layout)
+        self.form_layout.addRow(auto_accept_row)
         self.form_layout.addRow(self.align_channels_btn)
 
         self._section_widgets["align_arrays"] = [
@@ -407,6 +457,9 @@ class DecodingWorkflowPanel(QWidget):
             self.ncc_thresh_label,
             self.threshold_container,
             self.apply_shading_checkbox,
+            self.auto_accept_alignment_checkbox,
+            self.auto_accept_ncc_input,
+            auto_accept_row,
             self.align_channels_btn,
         ]
 
@@ -428,6 +481,14 @@ class DecodingWorkflowPanel(QWidget):
         self.form_layout.addRow(self.bead_generation_advanced_label)
         self.form_layout.addRow(self.use_stardist_bead_centers_checkbox)
         self.form_layout.addRow(self.area_multiplier_label, self.area_multiplier_input)
+        self.stardist_min_probability_label = QLabel("StarDist min probability:")
+        self.voronoi_min_intensity_label = QLabel("Voronoi min intensity:")
+        self.form_layout.addRow(
+            self.stardist_min_probability_label, self.stardist_min_probability_input
+        )
+        self.form_layout.addRow(
+            self.voronoi_min_intensity_label, self.voronoi_min_intensity_input
+        )
 
         self.form_layout.addRow(self.generate_beads_btn)
         self._section_widgets["bead_generation"] = [
@@ -441,6 +502,10 @@ class DecodingWorkflowPanel(QWidget):
             self.use_stardist_bead_centers_checkbox,
             self.area_multiplier_label,
             self.area_multiplier_input,
+            self.stardist_min_probability_label,
+            self.stardist_min_probability_input,
+            self.voronoi_min_intensity_label,
+            self.voronoi_min_intensity_input,
             self.generate_beads_btn,
         ]
 
@@ -546,6 +611,8 @@ class DecodingWorkflowPanel(QWidget):
         is_checked = state == Qt.CheckState.Checked
         self.stardist_model_path_input.setDisabled(not is_checked)
         self.stardist_guess_tiles_checkbox.setDisabled(not is_checked)
+        self.stardist_min_probability_input.setEnabled(is_checked)
+        self.voronoi_min_intensity_input.setEnabled(is_checked)
         self._sync_stardist_tiles_input_state()
 
     def on_stardist_guess_tiles_changed(self, state):
@@ -1055,6 +1122,8 @@ class DecodingWorkflowPanel(QWidget):
             "n_tiles": stardist_num_tiles,
             "use_stardist_bead_centers": self.use_stardist_bead_centers_checkbox.isChecked(),
             "area_multiplier": self._get_area_multiplier_value(),
+            "min_cell_probability": float(self.stardist_min_probability_input.value()),
+            "voronoi_min_intensity": float(self.voronoi_min_intensity_input.value()),
         }
 
     def _get_area_multiplier_value(self) -> float:

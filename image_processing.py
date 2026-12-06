@@ -2600,6 +2600,164 @@ def build_bead_export_frame(beads: pd.DataFrame, content: str) -> pd.DataFrame:
     return frame.loc[:, ready_cols + conf_cols]
 
 
+EXCEL_DATA_ROW_LIMIT = 1_048_575
+
+
+def stardist_calls_from_layer_probs(
+    df: pd.DataFrame,
+    num_cycles: int,
+    num_layers: int,
+    min_probability: float = 0.0,
+) -> pd.DataFrame:
+    """Argmax of the StarDist cell probability in each cycle.
+
+    Color 255 means every channel was 0, or the winning probability was below
+    ``min_probability``. The winning probability and every channel probability
+    are kept either way.
+    """
+    n_rows = len(df)
+    data: Dict[str, np.ndarray] = {
+        "x": df["x"].to_numpy(),
+        "y": df["y"].to_numpy(),
+    }
+    threshold = float(min_probability)
+    for cycle in range(int(num_cycles)):
+        layer_probs = []
+        for layer in range(int(num_layers)):
+            column = f"cy{cycle}_{layer}_prob"
+            if column in df.columns:
+                values = pd.to_numeric(df[column], errors="coerce").to_numpy(
+                    dtype=np.float64, copy=True
+                )
+            else:
+                values = np.zeros(n_rows, dtype=np.float64)
+            values = np.nan_to_num(values, nan=0.0, posinf=0.0, neginf=0.0)
+            layer_probs.append(values)
+        if layer_probs:
+            stacked = np.vstack(layer_probs)
+        else:
+            stacked = np.zeros((1, n_rows), dtype=np.float64)
+        best = stacked.max(axis=0)
+        color = stacked.argmax(axis=0).astype(np.int32)
+        blank = best <= 0
+        if threshold > 0:
+            blank = blank | (best < threshold)
+        data[f"cy{cycle}"] = np.where(blank, 255, color).astype(np.int32)
+        data[f"cy{cycle}_confidence"] = best
+        for layer, values in enumerate(layer_probs):
+            data[f"cy{cycle}_p{layer}"] = values
+    return pd.DataFrame(data)
+
+
+def _split_cycle_layer_column(name: str):
+    cycle_name, _, layer_name = str(name).rpartition("_")
+    if not cycle_name.startswith("cy") or not cycle_name[2:].isdigit():
+        return None
+    if not layer_name.isdigit():
+        return None
+    return int(cycle_name[2:]), int(layer_name)
+
+
+def voronoi_calls_from_medians(
+    locations: pd.DataFrame,
+    channel_medians,
+    min_intensity: float = 0.0,
+) -> pd.DataFrame | None:
+    """Argmax of the raw Voronoi median intensity in each cycle.
+
+    The margin is ``(best - second) / (best + second)`` on those raw medians.
+    Color 255 means every channel was 0, or the winning intensity was below
+    ``min_intensity``. Intensities and the margin are kept either way.
+    """
+    if not isinstance(channel_medians, dict) or not channel_medians:
+        return None
+    if "x" not in locations.columns or "y" not in locations.columns:
+        return None
+    grouped: Dict[int, list] = {}
+    n_rows = len(locations)
+    for name, values in channel_medians.items():
+        parsed = _split_cycle_layer_column(name)
+        if parsed is None:
+            continue
+        cycle, layer = parsed
+        array = np.nan_to_num(
+            np.asarray(values, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0
+        )
+        if array.shape != (n_rows,):
+            continue
+        grouped.setdefault(cycle, []).append((layer, array))
+    if not grouped:
+        return None
+    data: Dict[str, np.ndarray] = {
+        "x": locations["x"].to_numpy(),
+        "y": locations["y"].to_numpy(),
+    }
+    threshold = float(min_intensity)
+    for cycle in sorted(grouped):
+        layers = sorted(grouped[cycle], key=lambda item: item[0])
+        stacked = np.vstack([values for _, values in layers])
+        best = stacked.max(axis=0)
+        if stacked.shape[0] == 1:
+            second = np.zeros(n_rows, dtype=np.float64)
+        else:
+            second = np.partition(stacked, -2, axis=0)[-2]
+        denominator = best + second
+        margin = np.divide(
+            best - second,
+            denominator,
+            out=np.zeros(n_rows, dtype=np.float64),
+            where=denominator > 0,
+        )
+        color = stacked.argmax(axis=0).astype(np.int32)
+        blank = best <= 0
+        if threshold > 0:
+            blank = blank | (best < threshold)
+        data[f"cy{cycle}"] = np.where(blank, 255, color).astype(np.int32)
+        data[f"cy{cycle}_margin"] = margin
+        data[f"cy{cycle}_intensity"] = best
+        for layer, values in layers:
+            data[f"cy{cycle}_i{layer}"] = values
+    return pd.DataFrame(data)
+
+
+def write_bead_call_tables(
+    folder: str,
+    stardist_calls,
+    voronoi_calls,
+    file_format: str = "csv",
+) -> list[str]:
+    """Write the unfiltered StarDist and Voronoi call tables.
+
+    Excel is used only when every table fits in a worksheet. Larger tables are
+    written as CSV.
+    """
+    frames = []
+    for name, frame in (("stardist", stardist_calls), ("voronoi", voronoi_calls)):
+        if not isinstance(frame, pd.DataFrame) or frame.empty:
+            continue
+        if not any(is_cycle_color_column(column) for column in frame.columns):
+            continue
+        frames.append((name, frame))
+    if not frames:
+        return []
+    os.makedirs(folder, exist_ok=True)
+    use_excel = str(file_format).lower() == "xlsx" and all(
+        len(frame) <= EXCEL_DATA_ROW_LIMIT for _, frame in frames
+    )
+    if use_excel:
+        path = os.path.join(folder, "beads_calls.xlsx")
+        with pd.ExcelWriter(path) as writer:
+            for name, frame in frames:
+                frame.to_excel(writer, sheet_name=name, index=False)
+        return [path]
+    written = []
+    for name, frame in frames:
+        path = os.path.join(folder, f"beads_{name}.csv")
+        frame.to_csv(path, index=False)
+        written.append(path)
+    return written
+
+
 def resolve_layers_to_cycles(df, num_cycles, num_layers, invalid_value=255):
     final_df = df[["x", "y"]].copy()
     out_cols = [f"cy{i}" for i in range(num_cycles)]
@@ -2985,6 +3143,7 @@ def _compute_voronoi_ensemble_cache(
         "assigned_layers": assigned_layers,
         "assigned_values": assigned_values,
         "assigned_margins": assigned_margins,
+        "channel_medians": raw_cols,
         "min_assigned_value": float(min_assigned_value),
         "num_cycles": num_cycles,
     }
@@ -3033,6 +3192,8 @@ def _process_beads_notebook_stardist(
     ensemble_ratio_start=DEFAULT_ENSEMBLE_RATIO_START,
     ensemble_ratio_end=DEFAULT_ENSEMBLE_RATIO_END,
     ensemble_ratio_step=DEFAULT_ENSEMBLE_RATIO_STEP,
+    min_cell_probability=0.0,
+    voronoi_min_intensity=0.0,
 ):
     stardist_prob_thresh = 0.25 if max_size > 2000 else 0.1
     stardist_nms_thresh = 0.1
@@ -3117,6 +3278,12 @@ def _process_beads_notebook_stardist(
     if not is_running():
         return None
 
+    stardist_calls = stardist_calls_from_layer_probs(
+        bead_df,
+        num_cycles=num_cycles,
+        num_layers=num_layers,
+        min_probability=min_cell_probability,
+    )
     update_progress(60, "Assigning beads labels")
     bead_df = enforce_single_layer_per_cycle(
         bead_df,
@@ -3147,6 +3314,14 @@ def _process_beads_notebook_stardist(
         ensemble_cache_kwargs["progress_units_callback"] = progress_units_callback
     ensemble_cache = _compute_voronoi_ensemble_cache(
         **ensemble_cache_kwargs,
+    )
+    channel_medians = None
+    if isinstance(ensemble_cache, dict):
+        channel_medians = ensemble_cache.get("channel_medians")
+    voronoi_calls = voronoi_calls_from_medians(
+        pre_ensemble_beads,
+        channel_medians,
+        min_intensity=voronoi_min_intensity,
     )
     if not is_running():
         return None
@@ -3183,6 +3358,8 @@ def _process_beads_notebook_stardist(
         "ensemble_cache": ensemble_cache,
         "ensemble_sweep_stats": ensemble_sweep_stats,
         "ensemble_ratio_applied": ratio_applied,
+        "stardist_calls": stardist_calls,
+        "voronoi_calls": voronoi_calls,
         "cycles": {},
         "labeled_image": labeled_image,
     }
@@ -3840,6 +4017,8 @@ def process_beads(
     ensemble_ratio_start=DEFAULT_ENSEMBLE_RATIO_START,
     ensemble_ratio_end=DEFAULT_ENSEMBLE_RATIO_END,
     ensemble_ratio_step=DEFAULT_ENSEMBLE_RATIO_STEP,
+    min_cell_probability=0.0,
+    voronoi_min_intensity=0.0,
 ):
     try:
         parsed_area_multiplier = float(area_multiplier)
@@ -3848,6 +4027,14 @@ def process_beads(
         area_multiplier_value = parsed_area_multiplier
     except (TypeError, ValueError):
         area_multiplier_value = 1.8
+    try:
+        min_cell_probability = max(0.0, float(min_cell_probability))
+    except (TypeError, ValueError):
+        min_cell_probability = 0.0
+    try:
+        voronoi_min_intensity = max(0.0, float(voronoi_min_intensity))
+    except (TypeError, ValueError):
+        voronoi_min_intensity = 0.0
 
     trace_started_at = datetime.now().isoformat()
     trace_start = time.perf_counter()
@@ -3958,6 +4145,8 @@ def process_beads(
                     "ensemble_ratio_start": ensemble_ratio_start,
                     "ensemble_ratio_end": ensemble_ratio_end,
                     "ensemble_ratio_step": ensemble_ratio_step,
+                    "min_cell_probability": min_cell_probability,
+                    "voronoi_min_intensity": voronoi_min_intensity,
                 }
                 if progress_units_callback:
                     notebook_kwargs["progress_units_callback"] = progress_units_callback

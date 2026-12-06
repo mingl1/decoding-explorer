@@ -231,6 +231,12 @@ def test_process_beads_uses_notebook_stardist_path(monkeypatch):
     assert set(results["beads"].columns) == {"x", "y", "cy0", "cy1"}
     assert results["beads"].equals(results["post_resolution_beads"])
     assert set(results["pre_ensemble_beads"].columns) == {"x", "y", "cy0", "cy1"}
+    np.testing.assert_allclose(
+        results["stardist_calls"]["cy0_confidence"], [0.9, 0.8]
+    )
+    assert results["stardist_calls"]["cy0"].tolist() == [0, 1]
+    assert results["stardist_calls"]["cy1"].tolist() == [1, 0]
+    assert results["voronoi_calls"] is None
     assert isinstance(results["ensemble_sweep_stats"], pd.DataFrame)
     assert calls["cache"]["min_assigned_value"] == 0.1
     assert calls["sweep"] == {"start": 1.0, "end": 1.5, "step": 0.05}
@@ -335,6 +341,8 @@ def test_process_beads_stardist_forwards_custom_ensemble_sweep(monkeypatch):
         ensemble_ratio_start=1.0,
         ensemble_ratio_end=1.5,
         ensemble_ratio_step=0.05,
+        min_cell_probability=0.0,
+        voronoi_min_intensity=0.0,
     ):
         calls["center_mode"] = {
             "use_stardist_bead_centers": use_stardist_bead_centers,
@@ -344,6 +352,10 @@ def test_process_beads_stardist_forwards_custom_ensemble_sweep(monkeypatch):
             "start": ensemble_ratio_start,
             "end": ensemble_ratio_end,
             "step": ensemble_ratio_step,
+        }
+        calls["dropout"] = {
+            "min_cell_probability": min_cell_probability,
+            "voronoi_min_intensity": voronoi_min_intensity,
         }
         return {
             "beads": pd.DataFrame({"x": [1.0], "y": [1.0], "cy0": [0], "cy1": [1]}),
@@ -384,6 +396,8 @@ def test_process_beads_stardist_forwards_custom_ensemble_sweep(monkeypatch):
         ensemble_ratio_start=1.2,
         ensemble_ratio_end=1.6,
         ensemble_ratio_step=0.1,
+        min_cell_probability=0.25,
+        voronoi_min_intensity=12.0,
     )
 
     assert results is not None
@@ -392,6 +406,10 @@ def test_process_beads_stardist_forwards_custom_ensemble_sweep(monkeypatch):
         "area_multiplier": 2.7,
     }
     assert calls["sweep"] == {"start": 1.2, "end": 1.6, "step": 0.1}
+    assert calls["dropout"] == {
+        "min_cell_probability": 0.25,
+        "voronoi_min_intensity": 12.0,
+    }
 
 
 def test_process_beads_stardist_bead_centers_uses_stardist_detector(monkeypatch):
