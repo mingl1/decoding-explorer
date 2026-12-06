@@ -1,6 +1,13 @@
 # -*- mode: python ; coding: utf-8 -*-
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(SPEC)))
+
 from PyInstaller.utils.hooks import collect_submodules
 from PyInstaller.utils.hooks import copy_metadata
+
+from bundle_svgs import svg_datas
 
 datas = [('assets', 'assets')]
 hiddenimports = ['metadata']
@@ -8,7 +15,7 @@ datas += copy_metadata('scanpy')
 datas += copy_metadata('scikit-learn')
 hiddenimports += collect_submodules('scikit-learn')
 hiddenimports += collect_submodules('stardist')
-
+datas = svg_datas(datas)
 
 a = Analysis(
     ['main.py'],
