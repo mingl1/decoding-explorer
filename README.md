@@ -10,13 +10,19 @@ Each image has the same layout: a reference channel, then the fluorescent channe
 
 Each fluorescence channel is read on its own, which keeps a 16- or 20-cycle run within memory.
 
+Decoding uses the images after shading correction and alignment. Bead locations come from the reference brightfield, and each later cycle is warped onto that reference before its fluorescence is scored.
+
 ## Pipeline
 
-1. **Find bead locations once.** With the default settings, locations come from the reference brightfield. **Area multiplier** (default 1.8) changes how large a brightfield object must be to count as a bead. **Use StarDist for bead center detection** finds those locations with StarDist instead. Beads within 10 pixels of the image border are dropped. The same locations are used for every cycle.
+1. **Correct shading on the brightfield.** **Apply shading correction** is on by default and runs when you press **Align to Reference**. It corrects the reference channel of every assigned cycle, including Cycle 1. The brightfield is scaled from 16-bit to 8-bit, CLAHE evens out the local contrast (clip limit 2.0, tiles about 7 pixels on a side), and the result is stored as a 16-bit working image. Fluorescent channels are left unchanged. Uncheck the box to align the original brightfield.
 
-2. **Score every fluorescent channel with StarDist.** Each channel is normalized and passed through the StarDist model (`model_5_400epoch` unless another model path is set). The detection probability threshold is 0.1 when the image side is 2000 pixels or less, and 0.25 above that. Non-maximum suppression is 0.1. Those detection settings are fixed. At each bead, the result is a cell probability for that channel.
+2. **Align every later cycle to Cycle 1.** The brightfields used for matching are contrast-stretched between the 50th and 99th percentiles. The field is split into tiles (**Num Tiles**, default 10, with **Overlap**, default 250 pixels). Each tile is registered to the reference by optical flow. Feature matching is tried when the normalized cross-correlation is below 0.5, and an ITK refinement is tried when it is still below **NCC Thresh** (default 0.70). The transform chosen for a tile is applied to every channel of that cycle, so the fluorescent images move with the brightfield. Accept the alignment preview to keep the result. Later steps read each plane through this transform, cropped to **Max Size** (default 10000 pixels).
 
-3. **Build the three call tables** described below. The StarDist table is saved from those probabilities before any later cleanup. The ensemble table is a separate decision: it keeps a StarDist color only when every cycle has exactly one channel, and it lets Voronoi fill a bead only when StarDist left that bead unassigned.
+3. **Find bead locations once.** With the default settings, locations come from the Cycle 1 brightfield. **Area multiplier** (default 1.8) changes how large a brightfield object must be to count as a bead. **Use StarDist for bead center detection** finds those locations with StarDist instead. Beads within 10 pixels of the image border are dropped. The same locations are used for every cycle.
+
+4. **Score every fluorescent channel with StarDist.** Each aligned channel is scaled to 0–1 and percentile-normalized from the 1st to the 99.8th percentile, then passed through the StarDist model (`model_5_400epoch` unless another model path is set). The detection probability threshold is 0.1 when the image side is 2000 pixels or less, and 0.25 above that. Non-maximum suppression is 0.1. Those detection settings are fixed. At each bead, the result is a cell probability for that channel. Voronoi intensities are the raw aligned pixel values, before this normalization.
+
+5. **Build the three call tables** described below. The StarDist table is saved from those probabilities before any later cleanup. The ensemble table is a separate decision: it keeps a StarDist color only when every cycle has exactly one channel, and it lets Voronoi fill a bead only when StarDist left that bead unassigned.
 
 ## Output
 
