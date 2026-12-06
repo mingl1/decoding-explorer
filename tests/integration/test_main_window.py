@@ -232,6 +232,48 @@ class TestMainWindow:
             cy2_item.path,
             protein_item.path,
         ]
+        assert mock_align_channels.call_args.kwargs["auto_accept_ncc"] is None
+
+    def test_start_alignment_passes_auto_accept_threshold(
+        self, mock_main_window, mock_file_items
+    ):
+        window = mock_main_window
+        ref_item, cy1_item = mock_file_items[:2]
+        for file_item in [ref_item, cy1_item]:
+            window.vm.files[file_item.path] = file_item
+        window.vm.reference_item = ref_item
+        window.vm.dataset_cycle_assignments = {0: ref_item, 1: cy1_item}
+        window.vm.dataset_assignment_valid = True
+        window.metadata_view.apply_shading_checkbox.setChecked(False)
+        window.metadata_view.auto_accept_alignment_checkbox.setChecked(True)
+        window.metadata_view.auto_accept_ncc_input.setValue(0.85)
+
+        with patch.object(window.vm, "align_channels") as mock_align_channels:
+            window.start_alignment()
+
+        assert mock_align_channels.call_args.kwargs["auto_accept_ncc"] == 0.85
+
+    def test_shading_completion_keeps_auto_accept_threshold_from_click(
+        self, mock_main_window, mock_file_items
+    ):
+        window = mock_main_window
+        ref_item, cy1_item = mock_file_items[:2]
+        for file_item in [ref_item, cy1_item]:
+            window.vm.files[file_item.path] = file_item
+        window.vm.reference_item = ref_item
+        window.vm.dataset_cycle_assignments = {0: ref_item, 1: cy1_item}
+        window.vm.dataset_assignment_valid = True
+        window.metadata_view.auto_accept_alignment_checkbox.setChecked(True)
+        window.metadata_view.auto_accept_ncc_input.setValue(0.80)
+
+        with patch.object(window.vm, "apply_shading"):
+            window.start_alignment()
+        window.metadata_view.auto_accept_alignment_checkbox.setChecked(False)
+
+        with patch.object(window.vm, "align_channels") as mock_align_channels:
+            window.on_shading_complete([])
+
+        assert mock_align_channels.call_args.kwargs["auto_accept_ncc"] == 0.80
 
     def test_start_manual_alignment_starts_async_preview_loading(
         self, mock_main_window, mock_file_items

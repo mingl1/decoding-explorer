@@ -12,6 +12,7 @@ from PyQt6.QtCore import QObject, pyqtSignal
 from PyQt6.QtWidgets import QDialog
 
 import image_processing
+from align_arrays import alignment_meets_auto_accept
 from model.file_item import FileItem
 from model.status_enum import FileStatus
 from view.alignment_preview_dialog import AlignmentPreviewDialog
@@ -75,6 +76,7 @@ class FileManagerVM(QObject):
         self.dataset_assignment_reason = "Assign cycles to continue."
         self.emitted_files = set()
         self.register_thread = None
+        self._auto_accept_ncc = None
         self.bead_thread = None
         self.shading_thread = None
         self.folder_thread = None
@@ -657,9 +659,12 @@ class FileManagerVM(QObject):
         if corrected_values:
             self.metadata_corrected_sig.emit(corrected_values)
 
-    def align_channels(self, selected_files: list[FileItem]):
+    def align_channels(
+        self, selected_files: list[FileItem], auto_accept_ncc: float | None = None
+    ):
         if not self.reference_item:
             return
+        self._auto_accept_ncc = auto_accept_ncc
         from align_arrays import Register
 
         selected_files = [
@@ -710,6 +715,15 @@ class FileManagerVM(QObject):
                 # Fallback to first channel if ref_channel is out of bounds
                 moving_images.append(aligned_tifs[i][0])
 
+        scores = None
+        if self.register_thread is not None:
+            scores = getattr(self.register_thread, "cycle_min_ncc", None)
+        if alignment_meets_auto_accept(
+            scores, self._auto_accept_ncc, len(selected)
+        ) and len(aligned_tifs) == len(selected):
+            self._commit_alignment(aligned_tifs, selected)
+            return
+
         layer_labels = self._build_alignment_preview_layer_labels(selected)
         dialog = AlignmentPreviewDialog(
             target_image,
@@ -719,29 +733,32 @@ class FileManagerVM(QObject):
         )
 
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            to_be_updated = []
-            tile_alignments = None
-            if self.register_thread is not None:
-                tile_alignments = getattr(
-                    self.register_thread, "tile_alignments", None
-                )
-            transforms_ready = (
-                isinstance(tile_alignments, list)
-                and len(tile_alignments) == len(aligned_tifs)
-                and len(aligned_tifs) == len(selected)
-            )
-            from align_arrays import store_aligned_result
+            self._commit_alignment(aligned_tifs, selected)
 
-            for i, f in enumerate(selected):
-                my_f = self.files.get(f.path)
-                if not my_f:
-                    continue
-                transform = tile_alignments[i] if transforms_ready else None
-                store_aligned_result(my_f, aligned_tifs[i], transform)
-                my_f.status = FileStatus.AUTO_ALIGNED
-                my_f.metadata.prefix = FileStatus.AUTO_ALIGNED.name.lower()
-                to_be_updated.append(my_f)
-            self.file_information_update.emit(to_be_updated)
+    def _commit_alignment(
+        self, aligned_tifs: list[np.ndarray], selected: list[FileItem]
+    ):
+        to_be_updated = []
+        tile_alignments = None
+        if self.register_thread is not None:
+            tile_alignments = getattr(self.register_thread, "tile_alignments", None)
+        transforms_ready = (
+            isinstance(tile_alignments, list)
+            and len(tile_alignments) == len(aligned_tifs)
+            and len(aligned_tifs) == len(selected)
+        )
+        from align_arrays import store_aligned_result
+
+        for i, f in enumerate(selected):
+            my_f = self.files.get(f.path)
+            if not my_f:
+                continue
+            transform = tile_alignments[i] if transforms_ready else None
+            store_aligned_result(my_f, aligned_tifs[i], transform)
+            my_f.status = FileStatus.AUTO_ALIGNED
+            my_f.metadata.prefix = FileStatus.AUTO_ALIGNED.name.lower()
+            to_be_updated.append(my_f)
+        self.file_information_update.emit(to_be_updated)
 
     def _build_alignment_preview_layer_labels(
         self, selected: list[FileItem]

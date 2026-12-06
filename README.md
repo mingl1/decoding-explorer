@@ -15,6 +15,7 @@ Controls are in the side panel. **Statistics & Export** has a **Summary** tab.
 | Num Tiles | Align Arrays | 10 | Alignment tiles |
 | Overlap | Align Arrays | 250 | Tile overlap, pixels |
 | NCC Thresh | Align Arrays | 0.70 | When ITK registration runs |
+| Auto accept if all cycles above | Align Arrays | Off, 0.70 | Skip the preview when every cycle is at least this score |
 | Use StarDist for fluorescent layers | Bead Generation | On | StarDist scoring |
 | Model Path | Bead Generation | model_5_400epoch | StarDist model |
 | Guess Num Tiles for fluorescent layers | Bead Generation | On | StarDist tile count |
@@ -40,7 +41,7 @@ Fluorescence is loaded one channel at a time.
 
 1. **Shading.** **Align to Reference** runs **Apply shading correction** on the reference channel of every cycle: 16-bit to 8-bit, CLAHE, back to 16-bit. Fluorescence is left unmodified.
 
-2. **Alignment.** Brightfields are contrast-stretched and split into tiles. Each tile is aligned with optical flow. If the match is below 0.5, feature matching is tried. If it is still below **NCC Thresh**, ITK registration is tried. The transform is applied to every channel. Accept the preview. Later steps use this alignment, cropped to **Max Size**.
+2. **Alignment.** Brightfields are contrast-stretched and split into tiles. Each tile is aligned with optical flow. If the match is below 0.5, feature matching is tried. If it is still below **NCC Thresh**, ITK registration is tried. The transform is applied to every channel. Accept the preview. Check **Auto accept if all cycles above** to skip the preview when every cycle's lowest tile score is at least the value next to that box. Later steps use this alignment, cropped to **Max Size**.
 
 3. **Bead locations.** Found once, on the Cycle 1 brightfield. **Area multiplier** sets the smallest object kept. Beads within 10 pixels of the border are removed. The same locations are used for every cycle.
 

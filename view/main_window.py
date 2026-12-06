@@ -780,6 +780,7 @@ class MainWindow(QMainWindow):
             self.show_error("Assign at least one cycle besides the reference.")
             return
 
+        self._pending_auto_accept_ncc = self._alignment_auto_accept_ncc()
         if self.metadata_view.apply_shading_checkbox.isChecked():
             self.progress_bar.setVisible(True)
             self.status_label.setVisible(True)
@@ -801,7 +802,14 @@ class MainWindow(QMainWindow):
             self.cancel_button.setVisible(True)
             self.cancel_button.clicked.disconnect()
             self.cancel_button.clicked.connect(self.cancel_alignment)
-            self.vm.align_channels(selected_files)
+            self.vm.align_channels(
+                selected_files, auto_accept_ncc=self._pending_auto_accept_ncc
+            )
+
+    def _alignment_auto_accept_ncc(self):
+        if not self.metadata_view.auto_accept_alignment_checkbox.isChecked():
+            return None
+        return float(self.metadata_view.auto_accept_ncc_input.value())
 
     def cancel_shading(self):
         self.vm.cancel_shading()
@@ -1284,7 +1292,10 @@ class MainWindow(QMainWindow):
     def on_shading_complete(self, updated_files):
         self.cancel_button.clicked.disconnect()
         self.cancel_button.clicked.connect(self.cancel_alignment)
-        self.vm.align_channels(self.vm.selected_files)
+        self.vm.align_channels(
+            self.vm.selected_files,
+            auto_accept_ncc=getattr(self, "_pending_auto_accept_ncc", None),
+        )
 
     def cancel_alignment(self):
         self.vm.cancel_alignment()
