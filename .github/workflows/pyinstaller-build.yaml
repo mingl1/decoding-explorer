@@ -12,6 +12,33 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Verify packaged assets are not Git LFS pointers
+        shell: pwsh
+        run: |
+          $pointers = Get-ChildItem -Recurse -File assets | Where-Object {
+            $_.Length -lt 1024 -and (
+              Select-String -Path $_.FullName -Pattern '^version https://git-lfs.github.com/spec/v1' -Quiet -ErrorAction SilentlyContinue
+            )
+          }
+          if ($pointers) {
+            $pointers | ForEach-Object { Write-Host "LFS pointer: $($_.FullName)" }
+            throw "Checkout left Git LFS pointer files under assets/. PyInstaller would bundle those instead of the real files."
+          }
+          $svgs = Get-ChildItem -Recurse -File -Filter *.svg | Where-Object {
+            $_.FullName -notmatch '\\(\.git|dist|build|\.venv)\\'
+          }
+          if (-not $svgs) {
+            throw "No SVG files found to package."
+          }
+          foreach ($svg in $svgs) {
+            $text = Get-Content -Raw -Path $svg.FullName
+            if ($text -match 'git-lfs.github.com/spec/v1' -or $text -notmatch '<svg') {
+              throw "SVG is not a real SVG document: $($svg.FullName)"
+            }
+          }
 
       - name: Install uv
         uses: astral-sh/setup-uv@v4

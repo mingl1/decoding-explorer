@@ -1,8 +1,8 @@
 import os
 from typing import List
 
-from PyQt6.QtCore import QRectF, Qt, pyqtSignal
-from PyQt6.QtGui import QAction, QColor, QFont, QPainter
+from PyQt6.QtCore import QEvent, QRectF, Qt, pyqtSignal
+from PyQt6.QtGui import QAction, QColor, QFont, QImage, QPainter
 from PyQt6.QtSvg import QSvgRenderer  # For rendering SVGs
 from PyQt6.QtWidgets import (
     QFileDialog,
@@ -222,6 +222,51 @@ class FileTableWidget(QTableWidget):
         self.setItem(row, COLUMN_ALIGNMENT_CHANNEL, alignment_channel_item)
         self.update_button_visibility()
 
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (
+            QEvent.Type.PaletteChange,
+            QEvent.Type.ApplicationPaletteChange,
+        ):
+            viewport = self.viewport()
+            if viewport is not None:
+                viewport.update()
+
+    def _empty_state_svg_color(self) -> QColor:
+        background = self.palette().color(self.backgroundRole())
+        luminance = (
+            0.2126 * background.redF()
+            + 0.7152 * background.greenF()
+            + 0.0722 * background.blueF()
+        )
+        if luminance < 0.5:
+            return QColor("#aaaaaa")
+        return QColor("#555555")
+
+    def _paint_themed_svg(self, painter: QPainter, target: QRectF) -> None:
+        if not self.svg_renderer.isValid():
+            return
+        ratio = self.devicePixelRatioF()
+        image = QImage(
+            max(1, int(target.width() * ratio)),
+            max(1, int(target.height() * ratio)),
+            QImage.Format.Format_ARGB32_Premultiplied,
+        )
+        image.setDevicePixelRatio(ratio)
+        image.fill(Qt.GlobalColor.transparent)
+        logical = QRectF(0, 0, target.width(), target.height())
+        icon_painter = QPainter(image)
+        try:
+            icon_painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            self.svg_renderer.render(icon_painter, logical)
+            icon_painter.setCompositionMode(
+                QPainter.CompositionMode.CompositionMode_SourceIn
+            )
+            icon_painter.fillRect(logical, self._empty_state_svg_color())
+        finally:
+            icon_painter.end()
+        painter.drawImage(target.topLeft(), image)
+
     def paintEvent(self, event):
         super().paintEvent(event)
 
@@ -240,7 +285,7 @@ class FileTableWidget(QTableWidget):
                     svg_size,
                     svg_size,
                 )
-                self.svg_renderer.render(painter, svg_rect)
+                self._paint_themed_svg(painter, svg_rect)
 
             # ---- Draw Text ----
             font = QFont()
