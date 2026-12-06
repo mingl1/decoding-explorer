@@ -1,112 +1,101 @@
 # MIST Decoding 3.0
 
-This is the StarDist bead-decoding path. It is the path used when **Use StarDist for fluorescent layers** is checked, which is the default. Each bead keeps one location across cycles. Each cycle contributes one fluorescent color, so a 16-cycle run is a 16-color code.
+StarDist decoding, on when **Use StarDist for fluorescent layers** is checked. One bead location, one color per cycle.
 
 ## Glossary
 
-Controls are in the side panel. **Statistics & Export** contains a **Summary** tab.
+Side panel. **Statistics & Export** has a **Summary** tab.
 
 | Control | Section | Default | Changes |
 | --- | --- | --- | --- |
 | Assign Cycles | Dataset | | Which image is which cycle |
 | Apply shading correction | Align Arrays | On | Brightfield before alignment |
 | Align Ch | Align Arrays | 0 | Brightfield channel |
-| Max Size | Align Arrays | 10000 | Field used for alignment and decoding |
+| Max Size | Align Arrays | 10000 | Field size |
 | Num Tiles | Align Arrays | 10 | Alignment tiles |
-| Overlap | Align Arrays | 250 | Alignment tile overlap, in pixels |
-| NCC Thresh | Align Arrays | 0.70 | When alignment tries an ITK refinement |
-| Use StarDist for fluorescent layers | Bead Generation | On | This decoding path |
+| Overlap | Align Arrays | 250 | Tile overlap, pixels |
+| NCC Thresh | Align Arrays | 0.70 | ITK refinement cutoff |
+| Use StarDist for fluorescent layers | Bead Generation | On | This path |
 | Model Path | Bead Generation | model_5_400epoch | StarDist model |
 | Guess Num Tiles for fluorescent layers | Bead Generation | On | StarDist tile count |
-| Area Multiplier | Bead Generation | 1.8 | How large a brightfield object must be |
-| Use StarDist for bead center detection | Bead Generation | Off | Slower bead finder for missed small beads |
-| StarDist min probability | Bead Generation | 0 | StarDist table only |
-| Voronoi min intensity | Bead Generation | 0 | Voronoi table only |
-| Upload Protein Key | Statistics & Export → Summary | None | Protein counts only |
-| Lower Invalid / Lower Filter / Min Invalid | Statistics & Export → Summary | Ratio 1.0 | Ensemble file only |
+| Area Multiplier | Bead Generation | 1.8 | Minimum brightfield object size |
+| Use StarDist for bead center detection | Bead Generation | Off | Bead finder; slower |
+| StarDist min probability | Bead Generation | 0 | StarDist table |
+| Voronoi min intensity | Bead Generation | 0 | Voronoi table |
+| Upload Protein Key | Statistics & Export → Summary | None | Protein counts |
+| Lower Invalid / Lower Filter / Min Invalid | Statistics & Export → Summary | Ratio 1.0 | Ensemble file |
 | Ready / Comprehensive, CSV / XLSX | Export dialog | Ready, CSV | Ensemble columns and file type |
 
-These are fixed: CLAHE clip limit 2.0 and about 7-pixel tiles, alignment contrast from the 50th to the 99th percentile, the 10-pixel border drop, fluorescence normalization from the 1st to the 99.8th percentile, StarDist detection probability 0.1 or 0.25, non-maximum suppression 0.1, and the ensemble intensity gate of 0.1.
+Fixed, not in the panel: CLAHE clip 2.0 and ~7 px tiles; alignment contrast p50–p99; 10 px border drop; fluorescence norm p1–p99.8; StarDist probability 0.1 at or below 2000 px, 0.25 above, NMS 0.1; ensemble intensity gate 0.1.
 
 ## Input
 
-Load one image per cycle and assign it in **Assign Cycles**. Cycle 1 is the reference. It supplies the brightfield used to find beads, and its fluorescence becomes `cy0` in the tables. Cycle 2 becomes `cy1`, and so on. A 16-cycle dataset is 16 assigned images.
+One image per cycle, assigned with **Assign Cycles**. Cycle 1 is the reference brightfield and `cy0`. Cycle 2 is `cy1`.
 
-Each image has the same layout: a reference channel, then the fluorescent channels. Color `0` is the first channel after the reference channel, color `1` is the next, and so on. Three fluorescent colors is the usual case. The protein key is optional. It is used for protein counts, and decoding runs without it.
+Each image is a reference channel, then fluorescent channels. Color `0` is the first channel after the reference. Three fluorescent colors is typical. The protein key is optional and only feeds protein counts.
 
-Each fluorescence channel is read on its own, which keeps a 16- or 20-cycle run within memory.
-
-Decoding uses the images after shading correction and alignment. Bead locations come from the reference brightfield, and each later cycle is warped onto that reference before its fluorescence is scored.
+Each fluorescence plane is read on its own.
 
 ## Pipeline
 
-1. **Correct shading on the brightfield.** **Apply shading correction** is on by default and runs when you press **Align to Reference**. It corrects the reference channel of every assigned cycle, including Cycle 1. The brightfield is scaled from 16-bit to 8-bit, CLAHE evens out the local contrast (clip limit 2.0, tiles about 7 pixels on a side), and the result is stored as a 16-bit working image. Fluorescent channels are left unchanged. Uncheck the box to align the original brightfield.
+1. **Shading.** **Align to Reference** runs **Apply shading correction** on every cycle's reference channel: 16-bit to 8-bit, CLAHE, back to 16-bit. Fluorescence is left as captured.
 
-2. **Align every later cycle to Cycle 1.** The brightfields used for matching are contrast-stretched between the 50th and 99th percentiles. The field is split into tiles (**Num Tiles**, default 10, with **Overlap**, default 250 pixels). Each tile is registered to the reference by optical flow. Feature matching is tried when the normalized cross-correlation is below 0.5, and an ITK refinement is tried when it is still below **NCC Thresh** (default 0.70). The transform chosen for a tile is applied to every channel of that cycle, so the fluorescent images move with the brightfield. Accept the alignment preview to keep the result. Later steps read each plane through this transform, cropped to **Max Size** (default 10000 pixels).
+2. **Alignment.** Brightfields are contrast-stretched and split into tiles. Each tile is matched by optical flow, then feature matching if NCC is below 0.5, then ITK if it is still below **NCC Thresh**. That transform is applied to every channel. Accept the preview. Later steps read through the warp, cropped to **Max Size**.
 
-3. **Find bead locations once.** Locations come from the Cycle 1 brightfield. **Area multiplier** (default 1.8) changes how large a brightfield object must be to count as a bead. Beads within 10 pixels of the image border are dropped. The same locations are used for every cycle.
+3. **Bead locations.** Once, from the Cycle 1 brightfield. **Area multiplier** sets the minimum object size. Beads within 10 px of the border are dropped. The same locations are used for every cycle.
 
-4. **Score every fluorescent channel with StarDist.** Each aligned channel is scaled to 0–1 and percentile-normalized from the 1st to the 99.8th percentile, then passed through the StarDist model (`model_5_400epoch` unless another model path is set). The detection probability threshold is 0.1 when the image side is 2000 pixels or less, and 0.25 above that. Non-maximum suppression is 0.1. Those detection settings are fixed. At each bead, the result is a cell probability for that channel. Voronoi intensities are the raw aligned pixel values, before this normalization.
+4. **StarDist.** Each aligned fluorescence channel is scaled to 0–1, percentile-normalized, and run through the model. The score at a bead is that channel's cell probability. Voronoi uses the raw aligned pixels, before this normalization.
 
-5. **Build the three call tables** described below. The StarDist table is saved from those probabilities before any later cleanup. The ensemble table is a separate decision: it keeps a StarDist color only when every cycle has exactly one channel, and it lets Voronoi fill a bead only when StarDist left that bead unassigned.
+5. **Calls.** StarDist colors are saved before cleanup. The ensemble keeps a StarDist color only when every cycle has exactly one channel, and fills the rest from Voronoi.
 
 ## Output
 
-Export writes all three tables together. Choose CSV or XLSX in the export dialog. **Ready** and **Comprehensive** change only the ensemble file.
+Export writes all three tables. CSV or XLSX is chosen in the dialog. **Ready** and **Comprehensive** change only the ensemble file.
 
-`x` and `y` are pixel coordinates in the processed image. `cyN` is the color for that cycle. `255` means no color was called. A blanked row still keeps its score, so later statistics can use beads that were not called.
+`x` and `y` are pixels in the processed image. `cyN` is the color. `255` is no call. Blanked rows still keep their scores.
 
 ### StarDist — `beads_stardist.csv`
 
-One row per bead. For each cycle the color is the channel with the highest cell probability.
+Argmax cell probability per cycle. **StarDist min probability** (0–1) blanks this table only.
 
 | Column | Meaning |
 | --- | --- |
-| `cyN` | Winning channel. `255` when every channel probability is 0, or when the winner is below **StarDist min probability**. |
-| `cyN_confidence` | That winning probability. Kept when the color is `255`. |
+| `cyN` | Winning channel. `255` when every probability is 0, or the winner is below the cutoff. |
+| `cyN_confidence` | Winning probability, kept when the color is `255`. |
 | `cyN_p0`, `cyN_p1`, … | Probability of each fluorescent channel. |
-
-**StarDist min probability** is on the bead-generation panel. It runs from 0 to 1 and defaults to 0, which keeps a color whenever any channel is above 0. It changes this table only.
 
 ### Voronoi — `beads_voronoi.csv`
 
-One row per bead, including beads StarDist already called. For each cycle the color is the channel with the highest raw median intensity inside that bead’s Voronoi cell.
+Argmax raw median inside the Voronoi cell, including beads StarDist already called. **Voronoi min intensity** blanks this table only. Same units as `cyN_intensity`.
 
 | Column | Meaning |
 | --- | --- |
-| `cyN` | Winning channel. `255` when every channel intensity is 0, or when the winner is below **Voronoi min intensity**. |
-| `cyN_margin` | `(best - second) / (best + second)` on the raw medians. This is 0 when both are 0, and 1 when only one channel has intensity. |
-| `cyN_intensity` | Raw median intensity of the winning channel. |
-| `cyN_i0`, `cyN_i1`, … | Raw median intensity of each fluorescent channel. |
-
-**Voronoi min intensity** defaults to 0 and is in the same raw intensity units as `cyN_intensity`. It changes this table only.
+| `cyN` | Winning channel. `255` when every intensity is 0, or the winner is below the cutoff. |
+| `cyN_margin` | `(best - second) / (best + second)`. 0 when both are 0, 1 when only one channel has intensity. |
+| `cyN_intensity` | Raw median of the winning channel. |
+| `cyN_i0`, `cyN_i1`, … | Raw median of each fluorescent channel. |
 
 ### Ensemble — `beads_result.csv`
 
-This is the combined call. StarDist contributes a bead only when every cycle has exactly one fluorescent channel. Otherwise that bead is `255` in every cycle. Voronoi then supplies a color code only for those unassigned beads, and only when its own gates pass for every cycle:
+A StarDist row is kept only when every cycle has exactly one channel. Otherwise the row is `255` in every cycle. Voronoi fills those rows when, in every cycle, the winning min-max intensity is at least 0.1 and best/second is at least the ensemble ratio.
 
-- the winning min-max normalized intensity is at least 0.1 in every cycle
-- the best-to-second ratio is at least the selected ensemble ratio in every cycle
+The ratio runs from 1.0 to 1.5 in steps of 0.05, for this file only. **Lower Invalid** raises it, **Lower Filter** lowers it, **Min Invalid** clears the fill. The StarDist and Voronoi files are unchanged.
 
-The ratio runs from 1.0 to 1.5 in steps of 0.05 and applies to this file only. **Lower Invalid** raises it, **Lower Filter** lowers it, and **Min Invalid** clears the Voronoi fill. The StarDist and Voronoi files stay as they were written at generation time.
-
-**Ready** writes `x`, `y`, and `cyN`. **Comprehensive** also writes `cyN_confidence` for the call that was kept.
+**Ready** writes `x`, `y`, and `cyN`. **Comprehensive** also writes `cyN_confidence`.
 
 ### Excel
 
-StarDist and Voronoi share `beads_calls.xlsx`, on sheets named `stardist` and `voronoi`, when every table has at most 1,048,575 data rows. Larger tables are written as `beads_stardist.csv` and `beads_voronoi.csv`. The ensemble file stays `beads_result.xlsx` or `beads_result.csv` on its own.
+StarDist and Voronoi share `beads_calls.xlsx` (sheets `stardist` and `voronoi`) when each table has at most 1,048,575 data rows. Larger tables are `beads_stardist.csv` and `beads_voronoi.csv`. The ensemble file is always its own `beads_result.xlsx` or `beads_result.csv`.
 
 ## Troubleshooting
 
 ### Smaller beads are missing
 
-Lower **Area multiplier** below 1.8 so the brightfield detector keeps smaller objects.
+Lower **Area multiplier** below 1.8.
 
-If beads are still missing, turn on **Use StarDist for bead center detection**. StarDist then finds the locations on the Cycle 1 brightfield instead of the default detector. Generation takes longer, because StarDist runs on the brightfield as well as on every fluorescent channel. **Area multiplier** is unused while this option is on.
+If they are still missing, turn on **Use StarDist for bead center detection**. StarDist then finds locations on the Cycle 1 brightfield as well as scoring every fluorescent channel, so generation takes longer. **Area multiplier** is unused while this is on. The 10 px border drop still applies.
 
-Beads within 10 pixels of the image border are still dropped. The locations found here are still shared across every cycle.
-
-## Repository layout
+## Root Layout
 
 - `main.py`, `align_arrays.py`, `image_processing.py`, `utils.py`: core runtime modules.
 - `model/`, `view/`, `viewmodel/`: MVVM application code.
