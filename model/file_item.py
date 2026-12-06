@@ -37,6 +37,8 @@ class FileItem:
     dtype: str = ""
     beads: Optional[DataFrame] = None
     pre_ensemble_beads: Optional[DataFrame] = None
+    stardist_calls: Optional[DataFrame] = None
+    voronoi_calls: Optional[DataFrame] = None
     ensemble_cache: Optional[dict] = None
     ensemble_sweep_stats: Optional[DataFrame] = None
     ensemble_ratio_selected: Optional[float] = None

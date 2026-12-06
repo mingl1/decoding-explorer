@@ -238,6 +238,14 @@ def test_streamed_two_cycle_beads_match_all_at_once_assignment(monkeypatch):
         check_exact=True,
     )
     assert results["cycles"] == {}
+    assert len(results["stardist_calls"]) == len(results["beads"])
+    assert {"cy0", "cy0_confidence", "cy0_p0", "cy1", "cy1_confidence"}.issubset(
+        results["stardist_calls"].columns
+    )
+    assert results["voronoi_calls"] is not None
+    assert {"cy0", "cy0_margin", "cy0_intensity", "cy0_i0"}.issubset(
+        results["voronoi_calls"].columns
+    )
 
 
 def test_streamed_three_cycle_voronoi_fills_cy2_only_above_threshold(monkeypatch):
@@ -276,6 +284,11 @@ def test_streamed_three_cycle_voronoi_fills_cy2_only_above_threshold(monkeypatch
     assert beads["cy1"].tolist() == [0, 255]
     assert beads["cy2"].tolist() == [0, 255]
     assert results["cycles"] == {}
+    calls = results["voronoi_calls"].sort_values("x").reset_index(drop=True)
+    assert calls["cy0"].tolist() == [0, 255]
+    assert calls["cy2"].tolist() == [0, 255]
+    assert calls.loc[0, "cy0_intensity"] > 0
+    assert results["stardist_calls"]["cy0"].tolist() == [255, 255]
 
 
 def _centroids_and_probs(labels, details):

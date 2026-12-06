@@ -846,6 +846,8 @@ class FileManagerVM(QObject):
         ensemble_ratio_start=image_processing.DEFAULT_ENSEMBLE_RATIO_START,
         ensemble_ratio_end=image_processing.DEFAULT_ENSEMBLE_RATIO_END,
         ensemble_ratio_step=image_processing.DEFAULT_ENSEMBLE_RATIO_STEP,
+        min_cell_probability=0.0,
+        voronoi_min_intensity=0.0,
     ):
         assert self.reference_item is not None, (
             "Reference item must be set before generating beads."
@@ -879,6 +881,8 @@ class FileManagerVM(QObject):
                 ensemble_ratio_start=ensemble_ratio_start,
                 ensemble_ratio_end=ensemble_ratio_end,
                 ensemble_ratio_step=ensemble_ratio_step,
+                min_cell_probability=min_cell_probability,
+                voronoi_min_intensity=voronoi_min_intensity,
             ),
             stop,
         )
@@ -901,12 +905,16 @@ class FileManagerVM(QObject):
         ensemble_cache = results.get("ensemble_cache", None)
         ensemble_sweep_stats = results.get("ensemble_sweep_stats", None)
         ensemble_ratio_applied = results.get("ensemble_ratio_applied", None)
+        stardist_calls = results.get("stardist_calls", None)
+        voronoi_calls = results.get("voronoi_calls", None)
 
         self.files[reference_path].cycles = cycles
         self.files[reference_path].bboxs = bboxs
         self.files[reference_path].labeled_image = labeled_image
         self.files[reference_path].beads = beads
         self.files[reference_path].pre_ensemble_beads = pre_ensemble_beads
+        self.files[reference_path].stardist_calls = stardist_calls
+        self.files[reference_path].voronoi_calls = voronoi_calls
         self.files[reference_path].ensemble_cache = ensemble_cache
         self.files[reference_path].ensemble_sweep_stats = ensemble_sweep_stats
         self.files[reference_path].ensemble_ratio_applied = ensemble_ratio_applied

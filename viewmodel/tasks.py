@@ -275,6 +275,8 @@ def bead_upload_task(
 
     reference_file.beads = beads_df
     reference_file.pre_ensemble_beads = None
+    reference_file.stardist_calls = None
+    reference_file.voronoi_calls = None
     reference_file.ensemble_cache = None
     reference_file.ensemble_sweep_stats = None
     reference_file.ensemble_ratio_selected = None
@@ -376,6 +378,8 @@ def bead_generation_task(
     ensemble_ratio_start=image_processing.DEFAULT_ENSEMBLE_RATIO_START,
     ensemble_ratio_end=image_processing.DEFAULT_ENSEMBLE_RATIO_END,
     ensemble_ratio_step=image_processing.DEFAULT_ENSEMBLE_RATIO_STEP,
+    min_cell_probability=0.0,
+    voronoi_min_intensity=0.0,
 ):
     # Coerce params: UI settings persist these as strings or mixed types.
     stardist_use_guess_tiles = bool(stardist_use_guess_tiles)
@@ -390,6 +394,14 @@ def bead_generation_task(
     ensemble_ratio_start = float(ensemble_ratio_start)
     ensemble_ratio_end = float(ensemble_ratio_end)
     ensemble_ratio_step = float(ensemble_ratio_step)
+    try:
+        min_cell_probability = max(0.0, float(min_cell_probability))
+    except (TypeError, ValueError):
+        min_cell_probability = 0.0
+    try:
+        voronoi_min_intensity = max(0.0, float(voronoi_min_intensity))
+    except (TypeError, ValueError):
+        voronoi_min_intensity = 0.0
 
     estimator = BeadEtaEstimator(mode="stardist" if use_stardist else "legacy")
     run_started_at = time.monotonic()
@@ -538,6 +550,8 @@ def bead_generation_task(
                 ensemble_ratio_start=ensemble_ratio_start,
                 ensemble_ratio_end=ensemble_ratio_end,
                 ensemble_ratio_step=ensemble_ratio_step,
+                min_cell_probability=min_cell_probability,
+                voronoi_min_intensity=voronoi_min_intensity,
             )
         except Exception as e:
             error_holder[0] = e

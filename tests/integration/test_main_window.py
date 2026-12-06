@@ -16,7 +16,7 @@ class TestMainWindow:
         """MainWindow should create successfully with correct title."""
         window = mock_main_window
         assert window is not None
-        assert window.windowTitle() == "Decoding-Explorer"
+        assert window.windowTitle() == "MIST Decoding 3.0"
 
     def test_get_selected_files_returns_list(self, mock_main_window):
         """get_selected_files should return a list."""
@@ -173,6 +173,8 @@ class TestMainWindow:
             stardist_n_tiles=3,
             use_stardist_bead_centers=True,
             area_multiplier=2.2,
+            min_cell_probability=0.0,
+            voronoi_min_intensity=0.0,
             ensemble_ratio_start=image_processing.DEFAULT_ENSEMBLE_RATIO_START,
             ensemble_ratio_end=image_processing.DEFAULT_ENSEMBLE_RATIO_END,
             ensemble_ratio_step=image_processing.DEFAULT_ENSEMBLE_RATIO_STEP,
