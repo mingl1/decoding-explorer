@@ -18,7 +18,7 @@ Decoding uses the images after shading correction and alignment. Bead locations 
 
 2. **Align every later cycle to Cycle 1.** The brightfields used for matching are contrast-stretched between the 50th and 99th percentiles. The field is split into tiles (**Num Tiles**, default 10, with **Overlap**, default 250 pixels). Each tile is registered to the reference by optical flow. Feature matching is tried when the normalized cross-correlation is below 0.5, and an ITK refinement is tried when it is still below **NCC Thresh** (default 0.70). The transform chosen for a tile is applied to every channel of that cycle, so the fluorescent images move with the brightfield. Accept the alignment preview to keep the result. Later steps read each plane through this transform, cropped to **Max Size** (default 10000 pixels).
 
-3. **Find bead locations once.** With the default settings, locations come from the Cycle 1 brightfield. **Area multiplier** (default 1.8) changes how large a brightfield object must be to count as a bead. **Use StarDist for bead center detection** finds those locations with StarDist instead. Beads within 10 pixels of the image border are dropped. The same locations are used for every cycle.
+3. **Find bead locations once.** Locations come from the Cycle 1 brightfield. **Area multiplier** (default 1.8) changes how large a brightfield object must be to count as a bead. Beads within 10 pixels of the image border are dropped. The same locations are used for every cycle.
 
 4. **Score every fluorescent channel with StarDist.** Each aligned channel is scaled to 0–1 and percentile-normalized from the 1st to the 99.8th percentile, then passed through the StarDist model (`model_5_400epoch` unless another model path is set). The detection probability threshold is 0.1 when the image side is 2000 pixels or less, and 0.25 above that. Non-maximum suppression is 0.1. Those detection settings are fixed. At each bead, the result is a cell probability for that channel. Voronoi intensities are the raw aligned pixel values, before this normalization.
 
@@ -69,6 +69,16 @@ The ratio slider sweeps 1.0 to 1.5 in steps of 0.05 and applies to this file onl
 ### Excel
 
 StarDist and Voronoi share `beads_calls.xlsx`, on sheets named `stardist` and `voronoi`, when every table has at most 1,048,575 data rows. Larger tables are written as `beads_stardist.csv` and `beads_voronoi.csv`. The ensemble file stays `beads_result.xlsx` or `beads_result.csv` on its own.
+
+## Troubleshooting
+
+### Smaller beads are missing
+
+Lower **Area multiplier** below 1.8 so the brightfield detector keeps smaller objects.
+
+If beads are still missing, turn on **Use StarDist for bead center detection**. StarDist then finds the locations on the Cycle 1 brightfield instead of the default detector. Generation takes longer, because StarDist runs on the brightfield as well as on every fluorescent channel. **Area multiplier** is unused while this option is on.
+
+Beads within 10 pixels of the image border are still dropped. The locations found here are still shared across every cycle.
 
 ## Repository layout
 
