@@ -1,6 +1,32 @@
 # MIST Decoding 3.0
 
-This is the StarDist bead-decoding path. It is the path used when **Use StarDist** is checked, which is the default. Each bead keeps one location across cycles. Each cycle contributes one fluorescent color, so a 16-cycle run is a 16-color code.
+This is the StarDist bead-decoding path. It is the path used when **Use StarDist for fluorescent layers** is checked, which is the default. Each bead keeps one location across cycles. Each cycle contributes one fluorescent color, so a 16-cycle run is a 16-color code.
+
+## Glossary
+
+Controls are in the side panel. **Statistics & Export** contains a **Summary** tab.
+
+| Control | Section | Default | Changes |
+| --- | --- | --- | --- |
+| Assign Cycles | Dataset | | Which image is which cycle |
+| Apply shading correction | Align Arrays | On | Brightfield before alignment |
+| Align Ch | Align Arrays | 0 | Brightfield channel |
+| Max Size | Align Arrays | 10000 | Field used for alignment and decoding |
+| Num Tiles | Align Arrays | 10 | Alignment tiles |
+| Overlap | Align Arrays | 250 | Alignment tile overlap, in pixels |
+| NCC Thresh | Align Arrays | 0.70 | When alignment tries an ITK refinement |
+| Use StarDist for fluorescent layers | Bead Generation | On | This decoding path |
+| Model Path | Bead Generation | model_5_400epoch | StarDist model |
+| Guess Num Tiles for fluorescent layers | Bead Generation | On | StarDist tile count |
+| Area Multiplier | Bead Generation | 1.8 | How large a brightfield object must be |
+| Use StarDist for bead center detection | Bead Generation | Off | Slower bead finder for missed small beads |
+| StarDist min probability | Bead Generation | 0 | StarDist table only |
+| Voronoi min intensity | Bead Generation | 0 | Voronoi table only |
+| Upload Protein Key | Statistics & Export → Summary | None | Protein counts only |
+| Lower Invalid / Lower Filter / Min Invalid | Statistics & Export → Summary | Ratio 1.0 | Ensemble file only |
+| Ready / Comprehensive, CSV / XLSX | Export dialog | Ready, CSV | Ensemble columns and file type |
+
+These are fixed: CLAHE clip limit 2.0 and about 7-pixel tiles, alignment contrast from the 50th to the 99th percentile, the 10-pixel border drop, fluorescence normalization from the 1st to the 99.8th percentile, StarDist detection probability 0.1 or 0.25, non-maximum suppression 0.1, and the ensemble intensity gate of 0.1.
 
 ## Input
 
@@ -62,7 +88,7 @@ This is the combined call. StarDist contributes a bead only when every cycle has
 - the winning min-max normalized intensity is at least 0.1 in every cycle
 - the best-to-second ratio is at least the selected ensemble ratio in every cycle
 
-The ratio slider sweeps 1.0 to 1.5 in steps of 0.05 and applies to this file only. The StarDist and Voronoi files stay as they were written at generation time.
+The ratio runs from 1.0 to 1.5 in steps of 0.05 and applies to this file only. **Lower Invalid** raises it, **Lower Filter** lowers it, and **Min Invalid** clears the Voronoi fill. The StarDist and Voronoi files stay as they were written at generation time.
 
 **Ready** writes `x`, `y`, and `cyN`. **Comprehensive** also writes `cyN_confidence` for the call that was kept.
 
