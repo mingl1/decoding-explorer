@@ -63,12 +63,6 @@ jobs:
         shell: pwsh
         run: Compress-Archive -Path dist\Decoding-Explorer -DestinationPath dist\Decoding-Explorer-folder.zip
 
-      - name: Upload standalone exe
-        uses: actions/upload-artifact@v4
-        with:
-          name: Decoding-Explorer-exe
-          path: dist\Decoding-Explorer.exe
-
       - name: Upload folder distribution
         uses: actions/upload-artifact@v4
         with:

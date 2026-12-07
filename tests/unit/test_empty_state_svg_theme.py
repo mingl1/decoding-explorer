@@ -57,3 +57,47 @@ def test_painted_svg_uses_theme_color_instead_of_black(mock_file_table_widget):
         for pixel in pixels
     )
     assert not any(pixel == QColor("#000000") for pixel in pixels)
+
+
+def test_missing_svg_file_uses_embedded_icon(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "view.file_table_widget.resource_path",
+        lambda relative: str(tmp_path / "missing.svg"),
+    )
+    from view.file_table_widget import load_upload_svg
+
+    renderer = load_upload_svg()
+
+    assert renderer.isValid()
+    assert renderer.defaultSize().width() == 800
+
+
+def test_lfs_pointer_uses_embedded_icon(tmp_path, monkeypatch):
+    pointer = tmp_path / "upload.svg"
+    pointer.write_bytes(b"version https://git-lfs.github.com/spec/v1\n")
+    monkeypatch.setattr(
+        "view.file_table_widget.resource_path", lambda relative: str(pointer)
+    )
+    from view.file_table_widget import load_upload_svg
+
+    renderer = load_upload_svg()
+
+    assert renderer.isValid()
+    assert renderer.defaultSize().width() == 800
+
+
+def test_valid_svg_file_is_used(tmp_path, monkeypatch):
+    svg = tmp_path / "upload.svg"
+    svg.write_bytes(
+        b"<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12' "
+        b"viewBox='0 0 12 12'></svg>"
+    )
+    monkeypatch.setattr(
+        "view.file_table_widget.resource_path", lambda relative: str(svg)
+    )
+    from view.file_table_widget import load_upload_svg
+
+    renderer = load_upload_svg()
+
+    assert renderer.isValid()
+    assert renderer.defaultSize().width() == 12

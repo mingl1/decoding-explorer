@@ -1,8 +1,9 @@
 import os
+import sys
 from typing import List
 
 from PyQt6.QtCore import QEvent, QRectF, Qt, pyqtSignal
-from PyQt6.QtGui import QAction, QColor, QFont, QImage, QPainter
+from PyQt6.QtGui import QAction, QColor, QFont, QGuiApplication, QImage, QPainter
 from PyQt6.QtSvg import QSvgRenderer  # For rendering SVGs
 from PyQt6.QtWidgets import (
     QFileDialog,
@@ -16,6 +17,7 @@ from PyQt6.QtWidgets import (
 from model.file_item import FileItem
 from model.status_enum import FileStatus
 from utils import resource_path
+from view.upload_svg import UPLOAD_SVG
 from viewmodel.file_manager_vm import FileManagerVM
 
 COLUMN_FILENAME = 0
@@ -25,6 +27,35 @@ COLUMN_DTYPE = 3
 COLUMN_PHYSICAL_SIZE_X = 4
 COLUMN_PHYSICAL_SIZE_Y = 5
 COLUMN_ALIGNMENT_CHANNEL = 6
+
+
+def _upload_svg_candidates() -> list[str]:
+    paths = [resource_path("assets/upload.svg")]
+    if getattr(sys, "frozen", False):
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        meipass = getattr(sys, "_MEIPASS", "")
+        paths.extend(
+            [
+                os.path.join(exe_dir, "_internal", "assets", "upload.svg"),
+                os.path.join(exe_dir, "assets", "upload.svg"),
+                os.path.join(meipass, "_internal", "assets", "upload.svg"),
+            ]
+        )
+    unique: list[str] = []
+    for path in paths:
+        if path and path not in unique:
+            unique.append(path)
+    return unique
+
+
+def load_upload_svg() -> QSvgRenderer:
+    for path in _upload_svg_candidates():
+        if not os.path.isfile(path):
+            continue
+        renderer = QSvgRenderer(path)
+        if renderer.isValid():
+            return renderer
+    return QSvgRenderer(UPLOAD_SVG)
 
 
 def format_shape_by_axes(shape: tuple, axes: str) -> str:
@@ -78,7 +109,7 @@ class FileTableWidget(QTableWidget):
         header.hide()
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self.open_context_menu)
-        self.svg_renderer = QSvgRenderer(resource_path("assets/upload.svg"))
+        self.svg_renderer = load_upload_svg()
         self.browse_files_button = QPushButton("Browse Files", self)
         self.browse_folder_button = QPushButton("Browse Folder", self)
         self.browse_files_button.clicked.connect(self.browse_files)
@@ -233,6 +264,13 @@ class FileTableWidget(QTableWidget):
                 viewport.update()
 
     def _empty_state_svg_color(self) -> QColor:
+        app = QGuiApplication.instance()
+        if app is not None:
+            scheme = app.styleHints().colorScheme()
+            if scheme == Qt.ColorScheme.Dark:
+                return QColor("#aaaaaa")
+            if scheme == Qt.ColorScheme.Light:
+                return QColor("#555555")
         background = self.palette().color(self.backgroundRole())
         luminance = (
             0.2126 * background.redF()
