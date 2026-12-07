@@ -97,6 +97,7 @@ exe = EXE(
     a.scripts,
     splash,
     [],
+    exclude_binaries=True,
     name='Decoding-Explorer',
     debug=False,
     bootloader_ignore_signals=False,
