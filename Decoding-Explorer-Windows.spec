@@ -20,8 +20,11 @@ datas += collect_data_files('matplotlib')
 datas += collect_data_files('openvino')
 hiddenimports += collect_submodules('scikit-learn')
 hiddenimports += collect_submodules('stardist')
+hiddenimports += collect_submodules('decoders')
+hiddenimports += collect_submodules('numba')
 
 binaries = collect_dynamic_libs('openvino')
+binaries += collect_dynamic_libs('llvmlite')
 datas = svg_datas(datas)
 
 a = Analysis(

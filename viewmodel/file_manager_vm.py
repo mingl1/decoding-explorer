@@ -865,6 +865,8 @@ class FileManagerVM(QObject):
         ensemble_ratio_step=image_processing.DEFAULT_ENSEMBLE_RATIO_STEP,
         min_cell_probability=0.0,
         voronoi_min_intensity=0.0,
+        decoder_id: Optional[str] = None,
+        decoder_params: Optional[dict] = None,
     ):
         assert self.reference_item is not None, (
             "Reference item must be set before generating beads."
@@ -900,6 +902,8 @@ class FileManagerVM(QObject):
                 ensemble_ratio_step=ensemble_ratio_step,
                 min_cell_probability=min_cell_probability,
                 voronoi_min_intensity=voronoi_min_intensity,
+                decoder_id=decoder_id,
+                decoder_params=decoder_params,
             ),
             stop,
         )
@@ -924,26 +928,34 @@ class FileManagerVM(QObject):
         ensemble_ratio_applied = results.get("ensemble_ratio_applied", None)
         stardist_calls = results.get("stardist_calls", None)
         voronoi_calls = results.get("voronoi_calls", None)
+        post_filter = results.get("post_filter", None)
+        decoder_id = results.get("decoder_id", None)
 
-        self.files[reference_path].cycles = cycles
-        self.files[reference_path].bboxs = bboxs
-        self.files[reference_path].labeled_image = labeled_image
-        self.files[reference_path].beads = beads
-        self.files[reference_path].pre_ensemble_beads = pre_ensemble_beads
-        self.files[reference_path].stardist_calls = stardist_calls
-        self.files[reference_path].voronoi_calls = voronoi_calls
-        self.files[reference_path].ensemble_cache = ensemble_cache
-        self.files[reference_path].ensemble_sweep_stats = ensemble_sweep_stats
-        self.files[reference_path].ensemble_ratio_applied = ensemble_ratio_applied
-        self.files[reference_path].ensemble_ratio_selected = ensemble_ratio_applied
-        self.files[reference_path].status = FileStatus.BEADS_GENERATED
-        self.files[
-            reference_path
-        ].metadata.prefix = FileStatus.BEADS_GENERATED.name.lower()
-        self.files[reference_path].cycle_files = cycle_assignments
+        target = self.files[reference_path]
+        target.cycles = cycles
+        target.bboxs = bboxs
+        target.labeled_image = labeled_image
+        target.beads = beads
+        target.pre_ensemble_beads = pre_ensemble_beads
+        target.stardist_calls = stardist_calls
+        target.voronoi_calls = voronoi_calls
+        target.ensemble_cache = ensemble_cache
+        target.post_filter = post_filter
+        target.decoder_id = decoder_id
+        if post_filter is not None:
+            target.ensemble_sweep_stats = post_filter.sweep_stats
+            target.ensemble_ratio_applied = post_filter.applied_value
+            target.ensemble_ratio_selected = post_filter.selected_value
+        else:
+            target.ensemble_sweep_stats = ensemble_sweep_stats
+            target.ensemble_ratio_applied = ensemble_ratio_applied
+            target.ensemble_ratio_selected = ensemble_ratio_applied
+        target.status = FileStatus.BEADS_GENERATED
+        target.metadata.prefix = FileStatus.BEADS_GENERATED.name.lower()
+        target.cycle_files = cycle_assignments
         self.beads_generated.emit(beads)
         self.bead_progress.emit(100, "Done generating beads")
-        self.file_information_update.emit([self.files[reference_path]])
+        self.file_information_update.emit([target])
 
     def recompute_ensemble_sweep(
         self, file_item: FileItem, start: float, end: float, step: float
@@ -974,11 +986,39 @@ class FileManagerVM(QObject):
         self.file_information_update.emit([saved_f])
         return sweep_df
 
+    def apply_post_filter(self, file_item: FileItem, value: float) -> DataFrame:
+        if file_item.path not in self.files:
+            raise ValueError("File is not managed by the current session.")
+        saved_f = self.files[file_item.path]
+        if saved_f.post_filter is not None:
+            filtered_df = saved_f.post_filter.apply(float(value))
+            saved_f.beads = filtered_df
+            saved_f.ensemble_ratio_applied = saved_f.post_filter.applied_value
+            saved_f.ensemble_ratio_selected = saved_f.post_filter.selected_value
+            self.file_information_update.emit([saved_f])
+            return filtered_df
+        return self.apply_ensemble_ratio(file_item, value)
+
+    def reset_post_filter(self, file_item: FileItem) -> DataFrame:
+        if file_item.path not in self.files:
+            raise ValueError("File is not managed by the current session.")
+        saved_f = self.files[file_item.path]
+        if saved_f.post_filter is not None:
+            reset_df = saved_f.post_filter.reset()
+            saved_f.beads = reset_df
+            saved_f.ensemble_ratio_applied = saved_f.post_filter.applied_value
+            saved_f.ensemble_ratio_selected = saved_f.post_filter.selected_value
+            self.file_information_update.emit([saved_f])
+            return reset_df
+        return self.remove_ensemble_applied_changes(file_item)
+
     def apply_ensemble_ratio(self, file_item: FileItem, ratio: float) -> DataFrame:
         if file_item.path not in self.files:
             raise ValueError("File is not managed by the current session.")
         saved_f = self.files[file_item.path]
         if saved_f.pre_ensemble_beads is None or saved_f.ensemble_cache is None:
+            if saved_f.post_filter is not None:
+                return self.apply_post_filter(file_item, ratio)
             raise ValueError("No StarDist ensemble cache found for this file.")
         ensembled_df = image_processing.build_ensembled_beads_from_cache(
             pre_ensemble_beads=saved_f.pre_ensemble_beads,
@@ -988,6 +1028,9 @@ class FileManagerVM(QObject):
         saved_f.beads = ensembled_df
         saved_f.ensemble_ratio_applied = float(ratio)
         saved_f.ensemble_ratio_selected = float(ratio)
+        if saved_f.post_filter is not None:
+            saved_f.post_filter.applied_value = float(ratio)
+            saved_f.post_filter.selected_value = float(ratio)
         self.file_information_update.emit([saved_f])
         return ensembled_df
 
@@ -996,6 +1039,8 @@ class FileManagerVM(QObject):
             raise ValueError("File is not managed by the current session.")
         saved_f = self.files[file_item.path]
         if saved_f.pre_ensemble_beads is None:
+            if saved_f.post_filter is not None:
+                return self.reset_post_filter(file_item)
             raise ValueError("No pre-ensemble StarDist beads found for this file.")
         saved_f.beads = saved_f.pre_ensemble_beads.copy()
         saved_f.ensemble_ratio_applied = None
@@ -1008,6 +1053,9 @@ class FileManagerVM(QObject):
             )
         else:
             saved_f.ensemble_ratio_selected = None
+        if saved_f.post_filter is not None:
+            saved_f.post_filter.applied_value = None
+            saved_f.post_filter.selected_value = saved_f.ensemble_ratio_selected
         self.file_information_update.emit([saved_f])
         assert saved_f.beads is not None, (
             "Beads should not be None after removing ensemble applied changes."

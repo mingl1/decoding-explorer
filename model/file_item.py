@@ -1,7 +1,7 @@
 # models/file_item.py
 
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Optional
 
 from numpy.typing import NDArray
 from pandas import DataFrame, Series
@@ -43,6 +43,8 @@ class FileItem:
     ensemble_sweep_stats: Optional[DataFrame] = None
     ensemble_ratio_selected: Optional[float] = None
     ensemble_ratio_applied: Optional[float] = None
+    post_filter: Optional[Any] = None
+    decoder_id: Optional[str] = None
     cycles: Optional[dict[str, NDArray]] = None
     bboxs: Optional[Series] = None
     labeled_image: Optional[NDArray] = None
