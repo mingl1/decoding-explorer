@@ -281,6 +281,8 @@ def bead_upload_task(
     reference_file.ensemble_sweep_stats = None
     reference_file.ensemble_ratio_selected = None
     reference_file.ensemble_ratio_applied = None
+    reference_file.post_filter = None
+    reference_file.decoder_id = None
     reference_file.cycles = cycles
     reference_file.cycle_files = cycle_assignments
     reference_file.status = FileStatus.BEADS_GENERATED
@@ -380,7 +382,17 @@ def bead_generation_task(
     ensemble_ratio_step=image_processing.DEFAULT_ENSEMBLE_RATIO_STEP,
     min_cell_probability=0.0,
     voronoi_min_intensity=0.0,
+    decoder_id: str | None = None,
+    decoder_params: dict | None = None,
 ):
+    from decoders import get_decoder
+
+    if decoder_id is None:
+        resolved_decoder_id = "stardist_voronoi" if use_stardist else "legacy_watershed"
+    else:
+        resolved_decoder_id = str(decoder_id)
+    decoder_spec = get_decoder(resolved_decoder_id)
+
     # Coerce params: UI settings persist these as strings or mixed types.
     stardist_use_guess_tiles = bool(stardist_use_guess_tiles)
     stardist_n_tiles = max(int(stardist_n_tiles), 1)
@@ -403,7 +415,31 @@ def bead_generation_task(
     except (TypeError, ValueError):
         voronoi_min_intensity = 0.0
 
-    estimator = BeadEtaEstimator(mode="stardist" if use_stardist else "legacy")
+    merged_params = decoder_spec.default_params()
+    if decoder_id is None:
+        if resolved_decoder_id == "stardist_voronoi":
+            merged_params.update(
+                {
+                    "model_name": model_name,
+                    "stardist_use_guess_tiles": stardist_use_guess_tiles,
+                    "stardist_n_tiles": stardist_n_tiles,
+                    "use_stardist_bead_centers": use_stardist_bead_centers,
+                    "area_multiplier": area_multiplier,
+                    "ensemble_ratio_start": ensemble_ratio_start,
+                    "ensemble_ratio_end": ensemble_ratio_end,
+                    "ensemble_ratio_step": ensemble_ratio_step,
+                    "min_cell_probability": min_cell_probability,
+                    "voronoi_min_intensity": voronoi_min_intensity,
+                }
+            )
+        else:
+            merged_params["area_multiplier"] = area_multiplier
+    if decoder_params:
+        merged_params.update(decoder_params)
+
+    eta_mode = decoder_spec.eta_mode
+    use_lazy_tifs = bool(decoder_spec.lazy_tifs)
+    estimator = BeadEtaEstimator(mode=eta_mode)
     run_started_at = time.monotonic()
     last_emit = [
         -1,
@@ -415,7 +451,7 @@ def bead_generation_task(
     ):
         pct = int(progress_value)
         msg = str(progress_message or "Processing beads...")
-        if 0 <= pct < 100 and not use_stardist:
+        if 0 <= pct < 100 and eta_mode == "legacy":
             elapsed_bucket = int(max(0.0, time.monotonic() - run_started_at))
             if elapsed_bucket == last_emit[0] and msg == last_emit[1]:
                 return
@@ -468,7 +504,7 @@ def bead_generation_task(
         my_f = files.get(f.path)
         if not my_f:
             continue
-        if use_stardist:
+        if use_lazy_tifs:
             tifs.append(my_f)
         else:
             img = load_and_constrain_image(my_f, int(f.metadata.max_size))
@@ -477,8 +513,8 @@ def bead_generation_task(
     if stop.is_set():
         return None
 
-    # Phase 3: set workload for stardist ETA
-    if use_stardist:
+    # Phase 3: set workload for channel-scaled ETA modes
+    if eta_mode in ("stardist", "heuristic"):
         total_channels = 0
         for file_item in tifs:
             total_channels += image_processing.fluorescence_layer_count(file_item)
@@ -486,7 +522,7 @@ def bead_generation_task(
             total_channels=total_channels, max_size_pixels=ref_max_size
         )
 
-    # Phase 4: run process_beads in a thread with heartbeat
+    # Phase 4: run decoder in a thread with heartbeat
     progress_queue = queue.SimpleQueue()
 
     def _cb(p, m):
@@ -502,11 +538,16 @@ def bead_generation_task(
         if stop.is_set():
             return
         stage_message = None
-        if use_stardist:
+        if eta_mode == "stardist":
             if stage == "init_det_tiles":
                 stage_message = "Initial bead detection"
             elif stage == "activation_regions":
                 stage_message = "Processing fluorescence channels"
+        elif eta_mode == "heuristic":
+            if stage == "init_det_tiles":
+                stage_message = "Initial bead detection"
+            elif stage == "heuristic_classify":
+                stage_message = "Assigning bead colors"
         pct, msg, eta, rate = estimator.update_stage_units(
             stage=stage, done=done, total=total, message=stage_message
         )
@@ -521,7 +562,7 @@ def bead_generation_task(
             pct, msg, eta, rate = estimator.heartbeat()
             _format_and_put(pct, msg, eta, progress_queue)
 
-    # Heartbeat keeps progress ticking when process_beads goes silent between callbacks.
+    # Heartbeat keeps progress ticking when decoder goes silent between callbacks.
     hb_thread = threading.Thread(target=_heartbeat, daemon=True)
     hb_thread.start()
 
@@ -533,25 +574,15 @@ def bead_generation_task(
 
     def _run():
         try:
-            result_holder[0] = image_processing.process_beads(
+            result_holder[0] = decoder_spec.run(
                 ref_bf,
                 tifs,
                 max_size=ref_max_size,
+                params=merged_params,
                 signal_to_noise_cutoff=signal_to_noise_cutoff,
                 progress_callback=_cb,
                 progress_units_callback=_units_cb,
                 is_running_callback=lambda: not stop.is_set(),
-                use_stardist=use_stardist,
-                model_name=model_name,
-                stardist_use_guess_tiles=stardist_use_guess_tiles,
-                stardist_n_tiles=stardist_n_tiles,
-                use_stardist_bead_centers=use_stardist_bead_centers,
-                area_multiplier=area_multiplier,
-                ensemble_ratio_start=ensemble_ratio_start,
-                ensemble_ratio_end=ensemble_ratio_end,
-                ensemble_ratio_step=ensemble_ratio_step,
-                min_cell_probability=min_cell_probability,
-                voronoi_min_intensity=voronoi_min_intensity,
             )
         except Exception as e:
             error_holder[0] = e

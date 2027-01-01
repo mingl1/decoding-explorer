@@ -2597,6 +2597,8 @@ def build_bead_export_frame(beads: pd.DataFrame, content: str) -> pd.DataFrame:
         if conf not in frame.columns:
             frame[conf] = np.nan
         conf_cols.append(conf)
+    if "bead_confidence" in frame.columns:
+        conf_cols.append("bead_confidence")
     return frame.loc[:, ready_cols + conf_cols]
 
 
@@ -3194,6 +3196,9 @@ def _process_beads_notebook_stardist(
     ensemble_ratio_step=DEFAULT_ENSEMBLE_RATIO_STEP,
     min_cell_probability=0.0,
     voronoi_min_intensity=0.0,
+    color_assignment_mode="stardist",
+    heuristic_abstain_threshold=None,
+    skip_voronoi_ensemble=False,
 ):
     stardist_prob_thresh = 0.25 if max_size > 2000 else 0.1
     stardist_nms_thresh = 0.1
@@ -3203,9 +3208,14 @@ def _process_beads_notebook_stardist(
         stardist_n_tiles_value = max(int(stardist_n_tiles), 1)
     stardist_block_size = 700 if max_size <= 2000 else 2000
     activation_regions_progress_message = lambda msg: update_progress(30, msg)
+    assignment_mode = str(color_assignment_mode or "stardist")
+    if assignment_mode not in ("stardist", "heuristic"):
+        raise ValueError(f"Unknown color assignment mode: {assignment_mode}")
 
-    model_dir = _resolve_model_dir(model_name)
-    custom_model = load_custom_model(model_dir)
+    custom_model = None
+    if assignment_mode == "stardist" or use_stardist_bead_centers:
+        model_dir = _resolve_model_dir(model_name)
+        custom_model = load_custom_model(model_dir)
 
     update_progress(10, "Initial bead detection...")
     bf = brightfield[:max_size, :max_size]
@@ -3258,45 +3268,85 @@ def _process_beads_notebook_stardist(
         plane_readers.append(_plane_reader(image, file_item, max_size))
     num_cycles = len(tif_metadata)
     num_layers = _validate_fluorescence_layers(tif_metadata)
-    label_kwargs = {
-        "block_size": stardist_block_size,
-        "prob_thresh": stardist_prob_thresh,
-        "nms_thresh": stardist_nms_thresh,
-        "n_tiles": stardist_n_tiles_value,
-        "progress_callback": activation_regions_progress_message,
-    }
-    if progress_units_callback:
-        label_kwargs["progress_units_callback"] = progress_units_callback
-    bead_df = label_and_assign_fluorescence(
-        bead_df,
-        plane_readers,
-        tif_metadata,
-        max_size,
-        custom_model,
-        **label_kwargs,
-    )
-    if not is_running():
-        return None
+    post_filter_data = None
+    stardist_calls = None
+    if assignment_mode == "heuristic":
+        from decoders.heuristic_classifier import assign_cycle_colors_lr_v9
 
-    stardist_calls = stardist_calls_from_layer_probs(
-        bead_df,
-        num_cycles=num_cycles,
-        num_layers=num_layers,
-        min_probability=min_cell_probability,
-    )
-    update_progress(60, "Assigning beads labels")
-    bead_df = enforce_single_layer_per_cycle(
-        bead_df,
-        num_cycles=num_cycles,
-        num_layers=num_layers,
-        min_prob=0,
-        invalid_value=0,
-    )
-    pre_ensemble_beads = resolve_layers_to_cycles(
-        bead_df,
-        num_cycles=num_cycles,
-        num_layers=num_layers,
-    )
+        update_progress(60, "Assigning bead colors with lr_v9")
+        heuristic_out = assign_cycle_colors_lr_v9(
+            bead_df,
+            plane_readers,
+            tif_metadata,
+            max_size,
+            abstain_threshold=heuristic_abstain_threshold,
+            progress_callback=lambda msg: update_progress(60, msg),
+            progress_units_callback=progress_units_callback,
+            is_running_callback=is_running,
+            return_post_filter_data=bool(skip_voronoi_ensemble),
+        )
+        if heuristic_out is None:
+            return None
+        if bool(skip_voronoi_ensemble) and isinstance(heuristic_out, tuple):
+            pre_ensemble_beads, post_filter_data = heuristic_out
+        else:
+            pre_ensemble_beads = heuristic_out
+    else:
+        label_kwargs = {
+            "block_size": stardist_block_size,
+            "prob_thresh": stardist_prob_thresh,
+            "nms_thresh": stardist_nms_thresh,
+            "n_tiles": stardist_n_tiles_value,
+            "progress_callback": activation_regions_progress_message,
+        }
+        if progress_units_callback:
+            label_kwargs["progress_units_callback"] = progress_units_callback
+        bead_df = label_and_assign_fluorescence(
+            bead_df,
+            plane_readers,
+            tif_metadata,
+            max_size,
+            custom_model,
+            **label_kwargs,
+        )
+        if not is_running():
+            return None
+
+        stardist_calls = stardist_calls_from_layer_probs(
+            bead_df,
+            num_cycles=num_cycles,
+            num_layers=num_layers,
+            min_probability=min_cell_probability,
+        )
+        update_progress(60, "Assigning beads labels")
+        bead_df = enforce_single_layer_per_cycle(
+            bead_df,
+            num_cycles=num_cycles,
+            num_layers=num_layers,
+            min_prob=0,
+            invalid_value=0,
+        )
+        pre_ensemble_beads = resolve_layers_to_cycles(
+            bead_df,
+            num_cycles=num_cycles,
+            num_layers=num_layers,
+        )
+
+    if skip_voronoi_ensemble:
+        labeled_image = np.zeros(bf.shape, dtype=np.uint16)
+        return {
+            "beads": pre_ensemble_beads,
+            "post_resolution_beads": pre_ensemble_beads,
+            "pre_ensemble_beads": pre_ensemble_beads,
+            "ensemble_cache": None,
+            "ensemble_sweep_stats": pd.DataFrame(),
+            "ensemble_ratio_applied": None,
+            "stardist_calls": None,
+            "voronoi_calls": None,
+            "post_filter_data": post_filter_data,
+            "cycles": {},
+            "labeled_image": labeled_image,
+        }
 
     update_progress(72, "Running Voronoi ensemble analysis")
     if not is_running():
@@ -4019,6 +4069,9 @@ def process_beads(
     ensemble_ratio_step=DEFAULT_ENSEMBLE_RATIO_STEP,
     min_cell_probability=0.0,
     voronoi_min_intensity=0.0,
+    color_assignment_mode="stardist",
+    heuristic_abstain_threshold=None,
+    skip_voronoi_ensemble=False,
 ):
     try:
         parsed_area_multiplier = float(area_multiplier)
@@ -4148,6 +4201,15 @@ def process_beads(
                     "min_cell_probability": min_cell_probability,
                     "voronoi_min_intensity": voronoi_min_intensity,
                 }
+                if str(color_assignment_mode) != "stardist":
+                    notebook_kwargs["color_assignment_mode"] = str(color_assignment_mode)
+                    notebook_kwargs["heuristic_abstain_threshold"] = (
+                        None
+                        if heuristic_abstain_threshold is None
+                        else float(heuristic_abstain_threshold)
+                    )
+                if skip_voronoi_ensemble:
+                    notebook_kwargs["skip_voronoi_ensemble"] = True
                 if progress_units_callback:
                     notebook_kwargs["progress_units_callback"] = progress_units_callback
                 notebook_results = _process_beads_notebook_stardist(**notebook_kwargs)

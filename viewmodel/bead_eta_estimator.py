@@ -49,6 +49,15 @@ STARDIST_STAGE_ORDER = [
     "finalize",
 ]
 
+HEURISTIC_STAGE_ORDER = [
+    "load_images",
+    "preprocess",
+    "init_det_tiles",
+    "init_det_morphology",
+    "heuristic_classify",
+    "finalize",
+]
+
 LEGACY_PRIORS_PER_PIXEL_SQ = {
     "load_images": 6.0e-8,
     "preprocess": 1.0e-9,
@@ -73,6 +82,15 @@ STARDIST_PRIORS_PER_PIXEL_SQ = {
     "voronoi_sweep": 4.99e-7,
     "voronoi_apply": 4.01e-8,
     "finalize": 6.45e-9,
+}
+
+HEURISTIC_PRIORS_PER_PIXEL_SQ = {
+    "load_images": 4.0e-8,
+    "preprocess": 1.0e-8,
+    "init_det_tiles": 1.2e-7,
+    "init_det_morphology": 4.0e-8,
+    "heuristic_classify": 2.2e-8,
+    "finalize": 5.0e-9,
 }
 
 LEGACY_MESSAGE_STAGE_RULES = [
@@ -107,6 +125,17 @@ STARDIST_MESSAGE_STAGE_RULES = [
     (re.compile(r"^Done generating beads"), "finalize"),
 ]
 
+HEURISTIC_MESSAGE_STAGE_RULES = [
+    (re.compile(r"^Loading images"), "load_images"),
+    (re.compile(r"^Preprocessing brightfield image"), "preprocess"),
+    (re.compile(r"^Initial bead detection - finalizing"), "init_det_morphology"),
+    (re.compile(r"^Initial bead detection"), "init_det_tiles"),
+    (re.compile(r"^Getting activation regions from cycles"), "heuristic_classify"),
+    (re.compile(r"^Assigning bead colors"), "heuristic_classify"),
+    (re.compile(r"^Bead generation complete"), "finalize"),
+    (re.compile(r"^Done generating beads"), "finalize"),
+]
+
 OVERRUN_FLOOR_SECONDS = 10.0
 SCALE_MIN = 0.5
 SCALE_MAX = 3.0
@@ -127,12 +156,21 @@ class BeadEtaEstimator:
         mode: str,
         profile_store: Optional[EtaProfileStore] = None,
     ):
-        self.mode = "stardist" if mode == "stardist" else "legacy"
+        if mode == "stardist":
+            self.mode = "stardist"
+        elif mode == "heuristic":
+            self.mode = "heuristic"
+        else:
+            self.mode = "legacy"
         self._lock = Lock()
         if self.mode == "stardist":
             self._stage_order = list(STARDIST_STAGE_ORDER)
             self._priors = dict(STARDIST_PRIORS_PER_PIXEL_SQ)
             self._message_rules = STARDIST_MESSAGE_STAGE_RULES
+        elif self.mode == "heuristic":
+            self._stage_order = list(HEURISTIC_STAGE_ORDER)
+            self._priors = dict(HEURISTIC_PRIORS_PER_PIXEL_SQ)
+            self._message_rules = HEURISTIC_MESSAGE_STAGE_RULES
         else:
             self._stage_order = list(LEGACY_STAGE_ORDER)
             self._priors = dict(LEGACY_PRIORS_PER_PIXEL_SQ)
@@ -145,7 +183,7 @@ class BeadEtaEstimator:
                     self._priors[stage] = float(value)
         self._max_size: Optional[int] = None
         self._total_channels: Optional[int] = None
-        self._workload_ready = self.mode != "stardist"
+        self._workload_ready = self.mode not in ("stardist", "heuristic")
         self._expected_seconds: Dict[str, float] = self._compute_expected_seconds(
             DEFAULT_MAX_SIZE,
             1,
@@ -209,8 +247,8 @@ class BeadEtaEstimator:
         for stage in self._stage_order:
             prior = self._priors.get(stage, 0.0)
             if (
-                stage in ("activation_regions", "voronoi_cache")
-                and self.mode == "stardist"
+                (stage in ("activation_regions", "voronoi_cache") and self.mode == "stardist")
+                or (stage == "heuristic_classify" and self.mode == "heuristic")
             ):
                 if not include_activation:
                     out[stage] = 0.0
@@ -245,8 +283,8 @@ class BeadEtaEstimator:
             if elapsed <= 0:
                 continue
             if (
-                stage in ("activation_regions", "voronoi_cache")
-                and self.mode == "stardist"
+                (stage in ("activation_regions", "voronoi_cache") and self.mode == "stardist")
+                or (stage == "heuristic_classify" and self.mode == "heuristic")
             ):
                 channels = max(self._total_channels or 1, 1)
                 out[stage] = elapsed / (pixels_sq * channels)
