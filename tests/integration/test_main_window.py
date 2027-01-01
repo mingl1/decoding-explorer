@@ -148,6 +148,27 @@ class TestMainWindow:
 
             mock_error.assert_called_once_with("Assign cycles to continue.")
 
+    def test_start_bead_generation_defaults_to_heuristic_lr_v9(
+        self, mock_main_window, mock_file_item
+    ):
+        window = mock_main_window
+        window.vm.reference_item = mock_file_item
+        window.vm.files[mock_file_item.path] = mock_file_item
+        window.vm.dataset_cycle_assignments = {0: mock_file_item}
+        window.vm.dataset_assignment_valid = True
+
+        with patch.object(window.vm, "generate_beads") as mock_generate:
+            window.start_bead_generation()
+
+        mock_generate.assert_called_once_with(
+            {0: mock_file_item},
+            decoder_id="heuristic_lr_v9",
+            decoder_params={
+                "strictness": "balanced",
+                "area_multiplier": 1.8,
+            },
+        )
+
     def test_start_bead_generation_passes_stardist_and_default_sweep_settings(
         self, mock_main_window, mock_file_item, mocker
     ):
@@ -157,6 +178,7 @@ class TestMainWindow:
         window.vm.dataset_cycle_assignments = {0: mock_file_item}
         window.vm.dataset_assignment_valid = True
 
+        window.metadata_view.set_decoder("stardist_voronoi")
         window.metadata_view.stardist_guess_tiles_checkbox.setChecked(False)
         window.metadata_view.stardist_num_tiles_input.setText("3")
         window.metadata_view.use_stardist_bead_centers_checkbox.setChecked(True)
@@ -167,17 +189,19 @@ class TestMainWindow:
 
         mock_generate.assert_called_once_with(
             {0: mock_file_item},
-            use_stardist=True,
-            model_name="model_5_400epoch",
-            stardist_use_guess_tiles=False,
-            stardist_n_tiles=3,
-            use_stardist_bead_centers=True,
-            area_multiplier=2.2,
-            min_cell_probability=0.0,
-            voronoi_min_intensity=0.0,
-            ensemble_ratio_start=image_processing.DEFAULT_ENSEMBLE_RATIO_START,
-            ensemble_ratio_end=image_processing.DEFAULT_ENSEMBLE_RATIO_END,
-            ensemble_ratio_step=image_processing.DEFAULT_ENSEMBLE_RATIO_STEP,
+            decoder_id="stardist_voronoi",
+            decoder_params={
+                "model_name": "model_5_400epoch",
+                "stardist_use_guess_tiles": False,
+                "stardist_n_tiles": 3,
+                "use_stardist_bead_centers": True,
+                "area_multiplier": 2.2,
+                "min_cell_probability": 0.0,
+                "voronoi_min_intensity": 0.0,
+                "ensemble_ratio_start": image_processing.DEFAULT_ENSEMBLE_RATIO_START,
+                "ensemble_ratio_end": image_processing.DEFAULT_ENSEMBLE_RATIO_END,
+                "ensemble_ratio_step": image_processing.DEFAULT_ENSEMBLE_RATIO_STEP,
+            },
         )
 
     def test_start_alignment_includes_optional_protein_file(

@@ -4,6 +4,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(SPEC)))
 
+from PyInstaller.utils.hooks import collect_dynamic_libs
 from PyInstaller.utils.hooks import collect_submodules
 from PyInstaller.utils.hooks import copy_metadata
 
@@ -15,12 +16,15 @@ datas += copy_metadata('scanpy')
 datas += copy_metadata('scikit-learn')
 hiddenimports += collect_submodules('scikit-learn')
 hiddenimports += collect_submodules('stardist')
+hiddenimports += collect_submodules('decoders')
+hiddenimports += collect_submodules('numba')
+binaries = collect_dynamic_libs('llvmlite')
 datas = svg_datas(datas)
 
 a = Analysis(
     ['main.py'],
     pathex=[],
-    binaries=[],
+    binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],

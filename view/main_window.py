@@ -239,6 +239,10 @@ class MainWindow(QMainWindow):
             self.metadata_view.collapse_processing_sections()
 
     def _refresh_ensemble_controls(self, file_item: FileItem):
+        if file_item.post_filter is not None:
+            self.metadata_view.set_post_filter(file_item.post_filter)
+            return
+        self.metadata_view.reset_ensemble_btn.setText("Min Invalid")
         self.metadata_view.set_ensemble_sweep_stats(
             file_item.ensemble_sweep_stats,
             selected_ratio=file_item.ensemble_ratio_selected,
@@ -535,9 +539,16 @@ class MainWindow(QMainWindow):
             self.show_error("Please set a reference image first.")
             return
         try:
-            base_ratio = self._resolve_ensemble_ratio_base(reference_item)
-            ratio = round(base_ratio + float(delta), 2)
-            self.vm.apply_ensemble_ratio(reference_item, ratio)
+            if reference_item.post_filter is not None:
+                pf = reference_item.post_filter
+                target = (
+                    pf.step_stricter() if float(delta) > 0 else pf.step_permissive()
+                )
+                self.vm.apply_post_filter(reference_item, target)
+            else:
+                base_ratio = self._resolve_ensemble_ratio_base(reference_item)
+                ratio = round(base_ratio + float(delta), 2)
+                self.vm.apply_ensemble_ratio(reference_item, ratio)
             self._refresh_ensemble_controls(reference_item)
             if reference_item.beads is not None and not reference_item.beads.empty:
                 self.calculate_statistics_for_file(
@@ -555,15 +566,24 @@ class MainWindow(QMainWindow):
     def _apply_pending_ensemble_for_export(self, reference_item: FileItem) -> bool:
         selected_ratio = self.metadata_view.get_selected_ensemble_ratio()
         applied_ratio = reference_item.ensemble_ratio_applied
+        has_filter_backend = (
+            reference_item.post_filter is not None
+            or (
+                reference_item.pre_ensemble_beads is not None
+                and reference_item.ensemble_cache is not None
+            )
+        )
         if (
             selected_ratio is not None
             and applied_ratio is not None
             and abs(float(selected_ratio) - float(applied_ratio)) > 1e-9
-            and reference_item.pre_ensemble_beads is not None
-            and reference_item.ensemble_cache is not None
+            and has_filter_backend
         ):
             try:
-                self.vm.apply_ensemble_ratio(reference_item, float(selected_ratio))
+                if reference_item.post_filter is not None:
+                    self.vm.apply_post_filter(reference_item, float(selected_ratio))
+                else:
+                    self.vm.apply_ensemble_ratio(reference_item, float(selected_ratio))
                 self._refresh_ensemble_controls(reference_item)
             except Exception as e:
                 self.show_error(str(e))
@@ -668,7 +688,10 @@ class MainWindow(QMainWindow):
             self.show_error("Please set a reference image first.")
             return
         try:
-            self.vm.remove_ensemble_applied_changes(reference_item)
+            if reference_item.post_filter is not None:
+                self.vm.reset_post_filter(reference_item)
+            else:
+                self.vm.remove_ensemble_applied_changes(reference_item)
             self._refresh_ensemble_controls(reference_item)
             if reference_item.beads is not None and not reference_item.beads.empty:
                 self.calculate_statistics_for_file(
@@ -823,19 +846,18 @@ class MainWindow(QMainWindow):
         if assignments is None:
             return
 
-        # Get StarDist settings from the metadata view
-        stardist_settings = self.metadata_view.get_stardist_settings()
-        use_stardist = stardist_settings["use_stardist"]
-        model_name = stardist_settings["model_name"]
-        use_guess_tiles = stardist_settings["use_guess_tiles"]
-        stardist_n_tiles = stardist_settings["n_tiles"]
-        use_stardist_bead_centers = stardist_settings["use_stardist_bead_centers"]
-        area_multiplier = stardist_settings["area_multiplier"]
-        min_cell_probability = stardist_settings["min_cell_probability"]
-        voronoi_min_intensity = stardist_settings["voronoi_min_intensity"]
-        ensemble_ratio_start = image_processing.DEFAULT_ENSEMBLE_RATIO_START
-        ensemble_ratio_end = image_processing.DEFAULT_ENSEMBLE_RATIO_END
-        ensemble_ratio_step = image_processing.DEFAULT_ENSEMBLE_RATIO_STEP
+        decoder_id, decoder_params = self.metadata_view.get_decoder_selection()
+        if decoder_id == "stardist_voronoi":
+            decoder_params = dict(decoder_params)
+            decoder_params.setdefault(
+                "ensemble_ratio_start", image_processing.DEFAULT_ENSEMBLE_RATIO_START
+            )
+            decoder_params.setdefault(
+                "ensemble_ratio_end", image_processing.DEFAULT_ENSEMBLE_RATIO_END
+            )
+            decoder_params.setdefault(
+                "ensemble_ratio_step", image_processing.DEFAULT_ENSEMBLE_RATIO_STEP
+            )
 
         self.progress_bar.setVisible(True)
         self.status_label.setVisible(True)
@@ -844,17 +866,8 @@ class MainWindow(QMainWindow):
         self.cancel_button.clicked.connect(self.cancel_bead_generation)
         self.vm.generate_beads(
             assignments,
-            use_stardist=use_stardist,
-            model_name=model_name,
-            stardist_use_guess_tiles=use_guess_tiles,
-            stardist_n_tiles=stardist_n_tiles,
-            use_stardist_bead_centers=use_stardist_bead_centers,
-            area_multiplier=area_multiplier,
-            min_cell_probability=min_cell_probability,
-            voronoi_min_intensity=voronoi_min_intensity,
-            ensemble_ratio_start=ensemble_ratio_start,
-            ensemble_ratio_end=ensemble_ratio_end,
-            ensemble_ratio_step=ensemble_ratio_step,
+            decoder_id=decoder_id,
+            decoder_params=decoder_params,
         )
 
     def upload_bead_csv(self, csv_path: Optional[str] = None):
@@ -940,6 +953,8 @@ class MainWindow(QMainWindow):
             reference_item.ensemble_sweep_stats = None
             reference_item.ensemble_ratio_selected = None
             reference_item.ensemble_ratio_applied = None
+            reference_item.post_filter = None
+            reference_item.decoder_id = None
             reference_item.status = FileStatus.BEADS_GENERATED
             reference_item.metadata.prefix = FileStatus.BEADS_GENERATED.name.lower()
             self.vm.file_information_update.emit([reference_item])

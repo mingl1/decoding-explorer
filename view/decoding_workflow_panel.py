@@ -5,6 +5,7 @@ import pandas as pd
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
@@ -17,6 +18,7 @@ from PyQt6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSlider,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -24,6 +26,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from decoders import DEFAULT_DECODER_ID, get_decoder, list_decoders
 from model.file_item import FileItem
 from utils import is_dark_mode
 from viewmodel.metadata_vm import MetadataVM
@@ -219,7 +222,20 @@ class DecodingWorkflowPanel(QWidget):
         self.find_anchor_btn = QPushButton("Find Crop Anchor")
         self.find_anchor_btn.clicked.connect(self.find_crop_anchor_sig.emit)
 
-        # StarDist controls
+        # Modular decoder selector + per-decoder option pages
+        self.decoder_label = QLabel("Decoder:")
+        self.decoder_combo = QComboBox()
+        self.decoder_desc_label = QLabel("")
+        self.decoder_desc_label.setWordWrap(True)
+        desc_color = "#aaa" if is_dark_mode() else "#555"
+        self.decoder_desc_label.setStyleSheet(
+            f"color: {desc_color}; font-size: 11px; margin-bottom: 4px;"
+        )
+        self.decoder_options_stack = QStackedWidget()
+        self._decoder_page_index: dict[str, int] = {}
+        self._dynamic_param_widgets: dict[str, dict[str, tuple[object, QWidget]]] = {}
+
+        # StarDist controls (hosted on the StarDist + Voronoi page)
         self.use_stardist_checkbox = QCheckBox(
             "Use StarDist for fluorescent layers (Recommended)"
         )
@@ -266,6 +282,26 @@ class DecodingWorkflowPanel(QWidget):
             "Blank a Voronoi color when the winning raw median intensity is below this value. "
             "0 keeps a color whenever any channel has intensity. The margin is still saved."
         )
+
+        self.stardist_model_label = QLabel("Model Path:")
+        self.stardist_num_tiles_label = QLabel("StarDist Num Tiles:")
+        self.bead_generation_advanced_label = QLabel("Advanced:")
+        self.area_multiplier_label = QLabel("Area Multiplier:")
+        self.stardist_min_probability_label = QLabel("StarDist min probability:")
+        self.voronoi_min_intensity_label = QLabel("Voronoi min intensity:")
+
+        for spec in list_decoders():
+            self.decoder_combo.addItem(spec.display_name, spec.id)
+            if spec.id == "stardist_voronoi":
+                page = self._build_stardist_options_page()
+            else:
+                page = self._build_param_options_page(spec)
+            self._decoder_page_index[spec.id] = self.decoder_options_stack.addWidget(
+                page
+            )
+
+        self.decoder_combo.currentIndexChanged.connect(self._on_decoder_changed)
+        self.set_decoder(DEFAULT_DECODER_ID)
 
         self.upload_protein_key_btn = QPushButton("Upload Protein Key (optional)")
         self.upload_protein_key_btn.clicked.connect(self.upload_protein_key_files)
@@ -465,47 +501,16 @@ class DecodingWorkflowPanel(QWidget):
 
         self.form_layout.addRow(bead_generation_title)
         self.form_layout.addRow(bead_generation_sep)
-        self.form_layout.addRow(self.use_stardist_checkbox)
-
-        self.stardist_model_label = QLabel("Model Path:")
-        self.form_layout.addRow(
-            self.stardist_model_label, self.stardist_model_path_input
-        )
-        self.stardist_num_tiles_label = QLabel("StarDist Num Tiles:")
-        self.form_layout.addRow(self.stardist_guess_tiles_checkbox)
-        self.form_layout.addRow(
-            self.stardist_num_tiles_label, self.stardist_num_tiles_input
-        )
-        self.bead_generation_advanced_label = QLabel("Advanced:")
-        self.area_multiplier_label = QLabel("Area Multiplier:")
-        self.form_layout.addRow(self.bead_generation_advanced_label)
-        self.form_layout.addRow(self.use_stardist_bead_centers_checkbox)
-        self.form_layout.addRow(self.area_multiplier_label, self.area_multiplier_input)
-        self.stardist_min_probability_label = QLabel("StarDist min probability:")
-        self.voronoi_min_intensity_label = QLabel("Voronoi min intensity:")
-        self.form_layout.addRow(
-            self.stardist_min_probability_label, self.stardist_min_probability_input
-        )
-        self.form_layout.addRow(
-            self.voronoi_min_intensity_label, self.voronoi_min_intensity_input
-        )
+        self.form_layout.addRow(self.decoder_label, self.decoder_combo)
+        self.form_layout.addRow(self.decoder_desc_label)
+        self.form_layout.addRow(self.decoder_options_stack)
 
         self.form_layout.addRow(self.generate_beads_btn)
         self._section_widgets["bead_generation"] = [
-            self.use_stardist_checkbox,
-            self.stardist_model_label,
-            self.stardist_model_path_input,
-            self.stardist_guess_tiles_checkbox,
-            self.stardist_num_tiles_label,
-            self.stardist_num_tiles_input,
-            self.bead_generation_advanced_label,
-            self.use_stardist_bead_centers_checkbox,
-            self.area_multiplier_label,
-            self.area_multiplier_input,
-            self.stardist_min_probability_label,
-            self.stardist_min_probability_input,
-            self.voronoi_min_intensity_label,
-            self.voronoi_min_intensity_input,
+            self.decoder_label,
+            self.decoder_combo,
+            self.decoder_desc_label,
+            self.decoder_options_stack,
             self.generate_beads_btn,
         ]
 
@@ -607,13 +612,158 @@ class DecodingWorkflowPanel(QWidget):
             for file_item in self.vm.selected_files:
                 file_item.metadata.use_status_as_prefix = is_checked
 
+    def _build_stardist_options_page(self) -> QWidget:
+        page = QWidget()
+        form = QFormLayout(page)
+        form.setContentsMargins(0, 2, 0, 2)
+        form.setHorizontalSpacing(10)
+        form.setVerticalSpacing(5)
+        form.addRow(self.stardist_model_label, self.stardist_model_path_input)
+        form.addRow(self.stardist_guess_tiles_checkbox)
+        form.addRow(self.stardist_num_tiles_label, self.stardist_num_tiles_input)
+        form.addRow(self.bead_generation_advanced_label)
+        form.addRow(self.use_stardist_bead_centers_checkbox)
+        form.addRow(self.area_multiplier_label, self.area_multiplier_input)
+        form.addRow(
+            self.stardist_min_probability_label, self.stardist_min_probability_input
+        )
+        form.addRow(
+            self.voronoi_min_intensity_label, self.voronoi_min_intensity_input
+        )
+        return page
+
+    def _build_param_options_page(self, spec) -> QWidget:
+        page = QWidget()
+        form = QFormLayout(page)
+        form.setContentsMargins(0, 2, 0, 2)
+        form.setHorizontalSpacing(10)
+        form.setVerticalSpacing(5)
+        widgets_for_spec: dict[str, tuple[object, QWidget]] = {}
+        for param in spec.params:
+            if param.kind == "choice":
+                widget = QComboBox()
+                for label, val in param.choices:
+                    widget.addItem(str(label), val)
+                for idx in range(widget.count()):
+                    if widget.itemData(idx) == param.default:
+                        widget.setCurrentIndex(idx)
+                        break
+                if param.tooltip:
+                    widget.setToolTip(param.tooltip)
+                form.addRow(QLabel(f"{param.label}:"), widget)
+            elif param.kind == "bool":
+                widget = QCheckBox(param.label)
+                widget.setChecked(bool(param.default))
+                if param.tooltip:
+                    widget.setToolTip(param.tooltip)
+                form.addRow(widget)
+            else:
+                widget = QLineEdit(str(param.default))
+                widget.setAlignment(Qt.AlignmentFlag.AlignLeft)
+                if param.tooltip:
+                    widget.setToolTip(param.tooltip)
+                form.addRow(QLabel(f"{param.label}:"), widget)
+            widgets_for_spec[param.name] = (param, widget)
+        self._dynamic_param_widgets[spec.id] = widgets_for_spec
+        if spec.id == "heuristic_lr_v9":
+            if "strictness" in widgets_for_spec:
+                self.heuristic_strictness_combo = widgets_for_spec["strictness"][1]
+            if "area_multiplier" in widgets_for_spec:
+                self.heuristic_area_multiplier_input = widgets_for_spec[
+                    "area_multiplier"
+                ][1]
+        return page
+
+    def _on_decoder_changed(self, index: int):
+        decoder_id = self.decoder_combo.itemData(index)
+        if not decoder_id:
+            return
+        page_idx = self._decoder_page_index.get(str(decoder_id))
+        if page_idx is not None:
+            self.decoder_options_stack.setCurrentIndex(page_idx)
+        try:
+            spec = get_decoder(str(decoder_id))
+            self.decoder_desc_label.setText(spec.description)
+        except ValueError:
+            self.decoder_desc_label.setText("")
+        if str(decoder_id) == "stardist_voronoi":
+            self.use_stardist_checkbox.blockSignals(True)
+            self.use_stardist_checkbox.setChecked(True)
+            self.use_stardist_checkbox.blockSignals(False)
+            self._sync_stardist_tiles_input_state()
+
+    def set_decoder(self, decoder_id: str):
+        for idx in range(self.decoder_combo.count()):
+            if self.decoder_combo.itemData(idx) == decoder_id:
+                self.decoder_combo.setCurrentIndex(idx)
+                self._on_decoder_changed(idx)
+                return
+
+    def get_selected_decoder_id(self) -> str:
+        decoder_id = self.decoder_combo.currentData()
+        return str(decoder_id) if decoder_id else DEFAULT_DECODER_ID
+
+    def get_decoder_params(self, decoder_id: str | None = None) -> dict:
+        target_id = str(decoder_id or self.get_selected_decoder_id())
+        if target_id == "stardist_voronoi":
+            stardist_settings = self.get_stardist_settings()
+            return {
+                "model_name": stardist_settings["model_name"],
+                "stardist_use_guess_tiles": stardist_settings["use_guess_tiles"],
+                "stardist_n_tiles": stardist_settings["n_tiles"],
+                "use_stardist_bead_centers": stardist_settings[
+                    "use_stardist_bead_centers"
+                ],
+                "area_multiplier": stardist_settings["area_multiplier"],
+                "min_cell_probability": stardist_settings["min_cell_probability"],
+                "voronoi_min_intensity": stardist_settings["voronoi_min_intensity"],
+            }
+        widgets_for_spec = self._dynamic_param_widgets.get(target_id, {})
+        params = {}
+        for name, (param, widget) in widgets_for_spec.items():
+            if param.kind == "choice":
+                params[name] = widget.currentData()
+            elif param.kind == "bool":
+                params[name] = widget.isChecked()
+            elif param.kind == "float":
+                raw = widget.text().strip()
+                try:
+                    val = float(raw)
+                    if param.min_value is not None and val < param.min_value:
+                        val = float(param.default)
+                    params[name] = val
+                except ValueError:
+                    params[name] = float(param.default)
+            elif param.kind == "int":
+                raw = widget.text().strip()
+                try:
+                    val = int(raw)
+                    if param.min_value is not None and val < param.min_value:
+                        val = int(param.default)
+                    params[name] = val
+                except ValueError:
+                    params[name] = int(param.default)
+            else:
+                params[name] = widget.text()
+        return params
+
+    def get_decoder_selection(self) -> tuple[str, dict]:
+        decoder_id = self.get_selected_decoder_id()
+        return decoder_id, self.get_decoder_params(decoder_id)
+
     def on_stardist_checkbox_changed(self, state):
-        is_checked = state == Qt.CheckState.Checked
+        is_checked = state == Qt.CheckState.Checked or state == int(
+            Qt.CheckState.Checked.value
+        )
         self.stardist_model_path_input.setDisabled(not is_checked)
         self.stardist_guess_tiles_checkbox.setDisabled(not is_checked)
         self.stardist_min_probability_input.setEnabled(is_checked)
         self.voronoi_min_intensity_input.setEnabled(is_checked)
         self._sync_stardist_tiles_input_state()
+        if not is_checked and self.get_selected_decoder_id() == "stardist_voronoi":
+            self.set_decoder("legacy_watershed")
+        elif is_checked and self.get_selected_decoder_id() == "legacy_watershed":
+            self.set_decoder("stardist_voronoi")
 
     def on_stardist_guess_tiles_changed(self, state):
         self._sync_stardist_tiles_input_state()
@@ -1098,6 +1248,19 @@ class DecodingWorkflowPanel(QWidget):
         )
         self.ensemble_filtered_pct_label.setText(
             f"Preview Filtered: {float(row['filtered_pct']):.2f}%"
+        )
+
+    def set_post_filter(self, post_filter):
+        if post_filter is None:
+            self.reset_ensemble_btn.setText("Min Invalid")
+            self.set_ensemble_sweep_stats(None)
+            return
+        reset_label = getattr(post_filter, "reset_label", "Min Invalid")
+        self.reset_ensemble_btn.setText(str(reset_label))
+        self.set_ensemble_sweep_stats(
+            post_filter.sweep_stats,
+            selected_ratio=post_filter.selected_value,
+            applied_ratio=post_filter.applied_value,
         )
 
     def export_all(self):
