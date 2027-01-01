@@ -1281,7 +1281,8 @@ def _fused_disk29_physics_nb(
 
 @njit(parallel=True, cache=True)
 def _fused_score_v8_inline_nb(
-    col_score, key_feats, unc_only, q12_out, ch_idx, w_base, key_idx, unc_only_idx, b_val,
+    logits, r_sum, top1, top2, arg1, unc_all, want_unc, dmw_nc, q12_nc, temp_ctx_nc8,
+    ch_idx, n_channels, w_base, w_rel, w_marg, key_idx, unc_idx, b_val,
     # v7 LLRs & scalars
     llr_c, llr_m, llr_01, llr_dm, llr_dc, llr_dmw, llr_12_35,
     llr_dm_2p, llr_dc_2p, z_dm_2p,
@@ -1295,9 +1296,11 @@ def _fused_score_v8_inline_nb(
     # EK2 (18, n) asinh matrix + inline GMM (17, 5) + inline qnorm (27, 2)
     ek_s, ek_gmm_p, qn_p, ek_mat, sat_rat_l, k30, k55, k70,
 ):
-    n = len(col_score)
+    n = logits.shape[0]
     n_key = len(key_idx)
-    n_uo = len(unc_only_idx)
+    n_unc = len(unc_idx)
+    use_marg = n_channels >= 2
+    ch_u16 = np.uint16(ch_idx)
     for i in prange(n):
         f = np.empty(214, dtype=np.float32)
         ldm = llr_dm[i]
@@ -1328,7 +1331,8 @@ def _fused_score_v8_inline_nb(
 
         qcb = (lci - lb - qn_p[0, 0]) * qn_p[0, 1]
         q12b = (l12i - lb - qn_p[4, 0]) * qn_p[4, 1]
-        q12_out[i] = q12b
+        dmw_nc[i, ch_idx] = ldmw
+        q12_nc[i, ch_idx] = q12b
         f[7] = qcb
         f[8] = (lmi - lb - qn_p[1, 0]) * qn_p[1, 1]
         f[9] = (l_min3_x[i] - lb - qn_p[2, 0]) * qn_p[2, 1]
@@ -1634,17 +1638,128 @@ def _fused_score_v8_inline_nb(
         acc = np.float32(b_val)
         for j in range(214):
             acc += w_base[j] * f[j]
-        col_score[i] = acc
-        for k in range(n_key):
-            key_feats[k, ch_idx, i] = f[key_idx[k]]
-        for k in range(n_uo):
-            unc_only[k, ch_idx, i] = f[unc_only_idx[k]]
+
+        r_acc = np.float32(0.0)
+        m_acc = np.float32(0.0)
+        if ch_idx == 0:
+            for k in range(n_key):
+                val = f[key_idx[k]]
+                r_acc += w_rel[k] * val
+                wm = w_marg[k]
+                if use_marg and wm != np.float32(0.0):
+                    m_acc += wm * val
+                    top1[i, k] = val
+                    top2[i, k] = np.float32(-1e30)
+                    arg1[i, k] = np.uint16(0)
+        else:
+            for k in range(n_key):
+                val = f[key_idx[k]]
+                r_acc += w_rel[k] * val
+                wm = w_marg[k]
+                if use_marg and wm != np.float32(0.0):
+                    m_acc += wm * val
+                    t1 = top1[i, k]
+                    if val > t1:
+                        top2[i, k] = t1
+                        top1[i, k] = val
+                        arg1[i, k] = ch_u16
+                    elif val > top2[i, k]:
+                        top2[i, k] = val
+
+        logits[i, ch_idx] = acc + r_acc + m_acc
+        r_sum[i, ch_idx] = r_acc
+
+        temp_ctx_nc8[i, ch_idx, 0] = sl
+        temp_ctx_nc8[i, ch_idx, 1] = bleed_frac_m[i]
+        temp_ctx_nc8[i, ch_idx, 2] = bx
+        temp_ctx_nc8[i, ch_idx, 3] = sh
+        temp_ctx_nc8[i, ch_idx, 4] = sat_nbr[i]
+        temp_ctx_nc8[i, ch_idx, 5] = log_nbr_bg[i]
+        temp_ctx_nc8[i, ch_idx, 6] = b35
+        temp_ctx_nc8[i, ch_idx, 7] = d1i
+
+        if want_unc:
+            for u in range(n_unc):
+                unc_all[i, ch_idx, u] = f[unc_idx[u]]
 
 
 @njit(parallel=True, cache=True)
-def _gather_unc_top12_nb(logits, key_feats, unc_only, from_k, src_s, want_top2):
+def _finalize_rel_marg_temp_nb(
+    logits, r_sum, top1, top2, arg1, w_marg, dmw_nc, q12_nc, temp_ctx_nc8, w_temp
+):
+    """Exact streaming relative-mean, top-2 margin, and temperature-gate pass for arbitrary C."""
     n_beads, n_ch = logits.shape
-    n_unc = len(from_k)
+    n_key = top1.shape[1]
+    inv_c = np.float32(1.0 / float(n_ch))
+    slots = (0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 5)
+    clips = (80.0, 80.0, 40.0, 60.0, 60.0, 80.0, 60.0, 40.0, 15.0, 15.0, 15.0)
+    for i in prange(n_beads):
+        rm = np.float32(0.0)
+        for c in range(n_ch):
+            rm += r_sum[i, c]
+        rm *= inv_c
+
+        if n_ch < 2:
+            logits[i, 0] -= rm
+            continue
+
+        sum_t1 = np.float32(0.0)
+        for k in range(n_key):
+            wm = w_marg[k]
+            if wm != np.float32(0.0):
+                t1 = top1[i, k]
+                t2 = top2[i, k]
+                sum_t1 += wm * t1
+                logits[i, arg1[i, k]] += wm * (t1 - t2)
+
+        sub = rm + sum_t1
+
+        # Top-1 / Top-2 for dmw_nc and q12_nc across arbitrary C
+        d_t1 = dmw_nc[i, 0]
+        d_t2 = np.float32(-1e30)
+        d_a1 = 0
+        q_t1 = q12_nc[i, 0]
+        q_t2 = np.float32(-1e30)
+        q_a1 = 0
+        for c in range(1, n_ch):
+            dv = dmw_nc[i, c]
+            if dv > d_t1:
+                d_t2 = d_t1
+                d_t1 = dv
+                d_a1 = c
+            elif dv > d_t2:
+                d_t2 = dv
+            qv = q12_nc[i, c]
+            if qv > q_t1:
+                q_t2 = q_t1
+                q_t1 = qv
+                q_a1 = c
+            elif qv > q_t2:
+                q_t2 = qv
+
+        for c in range(n_ch):
+            md = dmw_nc[i, c] - (d_t2 if c == d_a1 else d_t1)
+            mq = q12_nc[i, c] - (q_t2 if c == q_a1 else q_t1)
+            tg = np.float32(0.0)
+            for j in range(11):
+                wj = w_temp[j]
+                if wj == np.float32(0.0):
+                    continue
+                sl = slots[j]
+                cl = np.float32(clips[j])
+                v = (md if j < 8 else mq) * temp_ctx_nc8[i, c, sl]
+                if v < -cl:
+                    v = -cl
+                elif v > cl:
+                    v = cl
+                tg += wj * v
+            logits[i, c] = logits[i, c] - sub + tg
+
+
+@njit(parallel=True, cache=True)
+def _gather_unc_top12_nb(logits, unc_all, want_top2):
+    n_beads, n_ch = logits.shape
+    n_unc = unc_all.shape[2]
     u1 = np.empty((n_beads, n_unc), dtype=np.float32)
     u2 = np.empty((n_beads, n_unc if want_top2 else 1), dtype=np.float32)
     for i in prange(n_beads):
@@ -1665,96 +1780,12 @@ def _gather_unc_top12_nb(logits, key_feats, unc_only, from_k, src_s, want_top2):
         if n_ch < 2:
             b2 = b1
         for j in range(n_unc):
-            ss = src_s[j]
-            if from_k[j]:
-                val1 = key_feats[ss, b1, i]
-            else:
-                val1 = unc_only[ss, b1, i]
-            if not math.isfinite(val1):
-                val1 = np.float32(0.0)
-            u1[i, j] = val1
+            val1 = unc_all[i, b1, j]
+            u1[i, j] = val1 if math.isfinite(val1) else np.float32(0.0)
             if want_top2:
-                if from_k[j]:
-                    val2 = key_feats[ss, b2, i]
-                else:
-                    val2 = unc_only[ss, b2, i]
-                if not math.isfinite(val2):
-                    val2 = np.float32(0.0)
-                u2[i, j] = val2
+                val2 = unc_all[i, b2, j]
+                u2[i, j] = val2 if math.isfinite(val2) else np.float32(0.0)
     return u1, u2
-
-
-def _fast_channel_margin_cn(arr_cn: np.ndarray) -> np.ndarray:
-    n_ch, n = arr_cn.shape
-    if n_ch < 2 or n == 0:
-        return np.zeros_like(arr_cn)
-    if n_ch == 4:
-        a0, a1, a2, a3 = arr_cn[0], arr_cn[1], arr_cn[2], arr_cn[3]
-        lo01, hi01 = np.minimum(a0, a1), np.maximum(a0, a1)
-        lo23, hi23 = np.minimum(a2, a3), np.maximum(a2, a3)
-        top1 = np.maximum(hi01, hi23)
-        top2 = np.maximum(np.minimum(hi01, hi23), np.maximum(lo01, lo23))
-        out = np.empty_like(arr_cn)
-        out[0] = a0 - np.where(a0 == top1, top2, top1)
-        out[1] = a1 - np.where(a1 == top1, top2, top1)
-        out[2] = a2 - np.where(a2 == top1, top2, top1)
-        out[3] = a3 - np.where(a3 == top1, top2, top1)
-        return out
-    if n_ch == 2:
-        out = np.empty_like(arr_cn)
-        out[0] = arr_cn[0] - arr_cn[1]
-        out[1] = arr_cn[1] - arr_cn[0]
-        return out
-    top1_idx = np.argmax(arr_cn, axis=0)
-    ar = np.arange(n)
-    top1 = arr_cn[top1_idx, ar]
-    tmp = arr_cn.copy()
-    tmp[top1_idx, ar] = -np.inf
-    top2 = tmp.max(axis=0)
-    out = np.empty_like(arr_cn)
-    for c in range(n_ch):
-        out[c] = arr_cn[c] - np.where(top1_idx == c, top2, top1)
-    return out
-
-
-def _fast_rel_marg_into(logits, key_feats_fcn, w_rel, w_marg, chunk=250_000):
-    n_key, n_ch, n_beads = key_feats_fcn.shape
-    for i0 in range(0, n_beads, chunk):
-        i1 = min(n_beads, i0 + chunk)
-        m = i1 - i0
-        rel_acc = np.zeros((n_ch, m), dtype=np.float32)
-        marg_acc = np.zeros((n_ch, m), dtype=np.float32)
-        for f in range(n_key):
-            s = key_feats_fcn[f, :, i0:i1]
-            wr = float(w_rel[f])
-            if wr != 0.0:
-                rel_acc += wr * s
-            wm = float(w_marg[f])
-            if wm != 0.0 and n_ch >= 2:
-                if n_ch == 4:
-                    a0, a1, a2, a3 = s[0], s[1], s[2], s[3]
-                    lo01, hi01 = np.minimum(a0, a1), np.maximum(a0, a1)
-                    lo23, hi23 = np.minimum(a2, a3), np.maximum(a2, a3)
-                    top1 = np.maximum(hi01, hi23)
-                    top2 = np.maximum(np.minimum(hi01, hi23), np.maximum(lo01, lo23))
-                    marg_acc[0] += wm * (a0 - np.where(a0 == top1, top2, top1))
-                    marg_acc[1] += wm * (a1 - np.where(a1 == top1, top2, top1))
-                    marg_acc[2] += wm * (a2 - np.where(a2 == top1, top2, top1))
-                    marg_acc[3] += wm * (a3 - np.where(a3 == top1, top2, top1))
-                elif n_ch == 2:
-                    marg_acc[0] += wm * (s[0] - s[1])
-                    marg_acc[1] += wm * (s[1] - s[0])
-                else:
-                    top1_idx = np.argmax(s, axis=0)
-                    ar = np.arange(m)
-                    top1 = s[top1_idx, ar]
-                    s_tmp = s.copy()
-                    s_tmp[top1_idx, ar] = -np.inf
-                    top2 = s_tmp.max(axis=0)
-                    for c in range(n_ch):
-                        marg_acc[c] += wm * (s[c] - np.where(top1_idx == c, top2, top1))
-        rel_acc -= rel_acc.mean(axis=0, keepdims=True)
-        logits[i0:i1] += (rel_acc + marg_acc).T
 
 
 def score_cycle_v8_logits(
@@ -1827,14 +1858,14 @@ def score_cycle_v8_logits(
             )
 
     n_key = model["n_key"]
-    n_uo = model["n_unc_only"]
+    n_unc = model["n_unc"]
     w_base = model["w_base"]
     w_rel = model["w_rel"]
     w_marg = model["w_marg"]
     w_temp = model["w_temp"]
     b_val = model["bias"]
     key_idx = model["key_idx"]
-    unc_only_idx = model["unc_only_idx"]
+    unc_idx = model["unc_idx"]
     do_chromatic = model["chromatic_shift_align"]
 
     o01_y, o01_x, w01 = _ring_offsets(0.0, 1.5)
@@ -1844,11 +1875,18 @@ def score_cycle_v8_logits(
     prior_on = 1.0 / max(n_channels, 1)
 
     logits = np.empty((n_beads, n_channels), dtype=np.float32)
-    key_feats = np.empty((n_key, n_channels, n_beads), dtype=np.float32)
-    unc_only = np.empty((n_uo, n_channels, n_beads), dtype=np.float32)
-    dmw_cn = np.empty((n_channels, n_beads), dtype=np.float32)
-    q12_cn = np.empty((n_channels, n_beads), dtype=np.float32)
-    temp_ctx = np.empty((8, n_channels, n_beads), dtype=np.float32)
+    r_sum = np.empty((n_beads, n_channels), dtype=np.float32)
+    top1 = np.empty((n_beads, n_key), dtype=np.float32)
+    top2 = np.empty((n_beads, n_key), dtype=np.float32)
+    arg1 = np.empty((n_beads, n_key), dtype=np.uint16)
+    unc_all = (
+        np.empty((n_beads, n_channels, n_unc), dtype=np.float32)
+        if return_unc
+        else np.empty((1, 1, 1), dtype=np.float32)
+    )
+    dmw_nc = np.empty((n_beads, n_channels), dtype=np.float32)
+    q12_nc = np.empty((n_beads, n_channels), dtype=np.float32)
+    temp_ctx_nc8 = np.empty((n_beads, n_channels, 8), dtype=np.float32)
     zero_ch_count = np.zeros(n_beads, dtype=np.int16)
 
     def _gmm(arr):
@@ -2046,10 +2084,9 @@ def score_cycle_v8_logits(
             qn_p[16 + qi, 0] = lo
             qn_p[16 + qi, 1] = 1.0 / max(float(hi - lo), 1e-6)
 
-        col_s = np.empty(n_beads, dtype=np.float32)
-        q12_cur = np.empty(n_beads, dtype=np.float32)
         _fused_score_v8_inline_nb(
-            col_s, key_feats, unc_only, q12_cur, ch_idx, w_base, key_idx, unc_only_idx, np.float32(b_val),
+            logits, r_sum, top1, top2, arg1, unc_all, bool(return_unc), dmw_nc, q12_nc, temp_ctx_nc8,
+            ch_idx, n_channels, w_base, w_rel, w_marg, key_idx, unc_idx, np.float32(b_val),
             llr_c, llr_m, llr_01, llr_dm, llr_dc, llr_dmw, llr_12_35,
             llr_dm_2p, llr_dc_2p, z_dm_2p,
             surv_m, surv_c, bleed_frac_m, bleed_frac_c, llr_snr_c, llr_snr_m,
@@ -2061,44 +2098,18 @@ def score_cycle_v8_logits(
             ek_s, ek_gmm_p, qn_p, ek_mat, sat_rat_l, k30, k55, k70,
         )
         del ek_mat, ek_s
-        logits[:, ch_idx] = col_s
-        dmw_cn[ch_idx] = llr_dmw
-        q12_cn[ch_idx] = q12_cur
-        temp_ctx[0, ch_idx] = slope_lin
-        temp_ctx[1, ch_idx] = bleed_frac_m
-        temp_ctx[2, ch_idx] = beta_xy
-        temp_ctx[3, ch_idx] = sharp
-        temp_ctx[4, ch_idx] = sat_nbr
-        temp_ctx[5, ch_idx] = log_nbr_bg
-        temp_ctx[6, ch_idx] = bowl_35
-        temp_ctx[7, ch_idx] = d1
 
-    if n_channels == 4:
-        _hnb.rel_marg_temp_c4_nb(logits, key_feats, w_rel, w_marg, dmw_cn, q12_cn, temp_ctx, w_temp)
-    else:
-        m_dmw = _fast_channel_margin_cn(dmw_cn)
-        m_q12 = _fast_channel_margin_cn(q12_cn)
-        t_specs = (
-            (0, True, 80.0), (1, True, 80.0), (2, True, 40.0), (3, True, 60.0),
-            (4, True, 60.0), (5, True, 80.0), (6, True, 60.0), (7, True, 40.0),
-            (0, False, 15.0), (1, False, 15.0), (5, False, 15.0),
-        )
-        for j, (slot, use_dmw, cl) in enumerate(t_specs):
-            wj = float(w_temp[j])
-            if wj != 0.0:
-                logits += (wj * np.clip((m_dmw if use_dmw else m_q12) * temp_ctx[slot], -cl, cl)).T
-        _fast_rel_marg_into(logits, key_feats, w_rel, w_marg)
-
-    del dmw_cn, q12_cn, temp_ctx
+    _finalize_rel_marg_temp_nb(
+        logits, r_sum, top1, top2, arg1, w_marg, dmw_nc, q12_nc, temp_ctx_nc8, w_temp
+    )
+    del r_sum, top1, top2, arg1, dmw_nc, q12_nc, temp_ctx_nc8
 
     unc_out = None
     if return_unc:
-        u1, u2 = _gather_unc_top12_nb(
-            logits, key_feats, unc_only, model["unc_from_key"], model["unc_src_slot"], want_top2
-        )
+        u1, u2 = _gather_unc_top12_nb(logits, unc_all, want_top2)
         unc_out = (u1, u2) if want_top2 else u1
 
-    del key_feats, unc_only
+    del unc_all
     dead_mask = zero_ch_count >= max(1, n_channels // 2)
     if not return_dead_mask and np.any(dead_mask):
         logits[dead_mask] = -30.0

@@ -138,7 +138,7 @@ def test_custom_registered_decoder_auto_populates_gui_panel(qapp):
         _REGISTRY.pop(custom_id, None)
 
 
-@pytest.mark.parametrize("n_channels", [2, 3, 4, 6])
+@pytest.mark.parametrize("n_channels", [2, 3, 4, 6, 16])
 def test_lr_v9_scales_to_arbitrary_channel_counts(n_channels):
     stacks, beads, expected, metas = _synthetic_two_cycle_data(n_channels=n_channels)
     assigned = assign_cycle_colors_lr_v9(
