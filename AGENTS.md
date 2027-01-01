@@ -6,45 +6,46 @@ This file provides guidance for agentic coding assistants working in this reposi
 
 ### Running the Application
 ```bash
-python main.py
+uv run python main.py
 ```
 
 ### Installing Dependencies
 ```bash
-pip install -r requirements.txt
+uv sync
 ```
+> Keep `uv.lock` in sync (`uv lock`) whenever modifying `pyproject.toml` — CI runs `uv sync --frozen --extra build`.
 
 ### Building Executable
 ```bash
-pip install pyinstaller
-pyinstaller main.py --onefile --windowed --name "Decoding-Explorer" --add-data "assets:assets"
+uv sync --frozen --extra build
+uv run --frozen pyinstaller Decoding-Explorer-Windows.spec
 ```
 
 ### Running Tests
 ```bash
 # Run all tests
-pytest
+uv run pytest
 
 # Run specific test file
-pytest tests/unit/test_file_manager_vm.py
+uv run pytest tests/unit/test_modular_decoders.py
 
 # Run single test
-pytest tests/unit/test_file_manager_vm.py::test_function_name
+uv run pytest tests/unit/test_modular_decoders.py::test_heuristic_post_filter_live_tuning_and_reset
 
 # Run by marker
-pytest -m unit
-pytest -m integration
-pytest -m e2e
+uv run pytest -m unit
+uv run pytest -m integration
+uv run pytest -m e2e
 
 # Run with verbose output
-pytest -v
+uv run pytest -v
 
 # Generate coverage report
-pytest --cov=. --cov-report=html
+uv run pytest --cov=. --cov-report=html
 ```
 
 ### Python Version
-- Python 3.10+ required (see `.python-version`)
+- Python `3.10.16–3.10.18` required (see `pyproject.toml` and `.python-version`)
 
 ---
 
@@ -100,8 +101,10 @@ class MetaData:
 ### File Organization
 - **Model** (`/model/`): Data structures, dataclasses, enums
 - **View** (`/view/`): PyQt6 UI components, dialogs, widgets
-- **ViewModel** (`/viewmodel/`): Business logic, state management, signals
-- **Root**: Utility modules (`utils.py`, `image_processing.py`, `align_arrays.py`)
+- **ViewModel** (`/viewmodel/`): Business logic, state management, signals, background tasks, ETA estimation
+- **Decoders** (`/decoders/`): Pluggable bead decoding registry (`registry.py`), contracts & `PostFilter` adapters (`base.py`), built-ins (`builtins.py`), and `lr_v9` classifier wrapper (`heuristic_classifier.py`) — see `docs/DECODERS.md`
+- **Assets** (`/assets/`): Packaged UI icons, StarDist models, and decoder weight files (`assets/decoders/heuristic_lr_v9.json`)
+- **Root**: Core runtime modules (`utils.py`, `image_processing.py`, `align_arrays.py`, `heuristic_v8.py`, `heuristic_numba.py`)
 
 ### MVVM Architecture
 - Views emit signals; ViewModels connect to them

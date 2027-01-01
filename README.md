@@ -1,114 +1,156 @@
-# MIST Decoding 3.0
+# MIST Decoding 3.0 (`Decoding-Explorer`)
 
-StarDist decoding runs when **Use StarDist for fluorescent layers** is checked. Each bead has one location. Each cycle adds one color.
+Desktop application for aligning multi-cycle bead microscopy images, decoding fluorescence barcodes, inspecting/cropping ROIs, and exporting per-bead color calls with calibrated confidence scores.
 
-## Glossary
+The default decoder is **Heuristic `lr_v9`**, a Numba-accelerated physics-based classifier that runs ~21× faster than StarDist + Voronoi while improving valid-bead recovery and reducing protein-count spread. **StarDist + Voronoi** and **Legacy Watershed** remain selectable from the **Decoder** dropdown.
 
-Controls are in the side panel. **Statistics & Export** has a **Summary** tab.
+> **Interactive Algorithm & Benchmark Walkthrough:** https://decoding-optimization-explainer.vercel.app
+> Visual guide to `lr_v9` (chromatic shift alignment, Exact-K 2.0 bleed subtraction, local PSF modeling, Stage-2 abstention) and full-field benchmarks across 11 slides.
 
-| Control | Section | Default | Changes |
+---
+
+## Quick Start
+
+Requires Python `3.10.16–3.10.18` and [`uv`](https://docs.astral.sh/uv/).
+
+```bash
+# Install dependencies from uv.lock
+uv sync
+
+# Launch the GUI
+uv run python main.py
+
+# Run the test suite
+uv run pytest
+
+# Build the Windows desktop bundle
+uv sync --frozen --extra build
+uv run --frozen pyinstaller Decoding-Explorer-Windows.spec
+```
+
+---
+
+## Controls Glossary
+
+Controls live in the right-hand workflow panel. **Statistics & Export** has a **Summary** tab.
+
+| Control | Section | Default | What It Controls |
 | --- | --- | --- | --- |
-| Assign Cycles | Dataset | | Which image is which cycle |
-| Apply shading correction | Align Arrays | On | Brightfield before alignment |
-| Align Ch | Align Arrays | 0 | Brightfield channel |
-| Max Size | Align Arrays | 10000 | Field size |
-| Num Tiles | Align Arrays | 10 | Alignment tiles |
-| Overlap | Align Arrays | 250 | Tile overlap, pixels |
-| NCC Thresh | Align Arrays | 0.70 | When ITK registration runs |
-| Auto accept if all cycles above | Align Arrays | Off, 0.70 | Skip the preview when every cycle is at least this score |
-| Use StarDist for fluorescent layers | Bead Generation | On | StarDist scoring |
-| Model Path | Bead Generation | model_5_400epoch | StarDist model |
-| Guess Num Tiles for fluorescent layers | Bead Generation | On | StarDist tile count |
-| Area Multiplier | Bead Generation | 1.8 | Smallest brightfield object kept |
-| Use StarDist for bead center detection | Bead Generation | Off | StarDist bead centers. Slower. |
-| StarDist min probability | Bead Generation | 0 | StarDist table |
-| Voronoi min intensity | Bead Generation | 0 | Voronoi table |
-| Upload Protein Key | Statistics & Export → Summary | None | Protein counts |
-| Lower Invalid / Lower Filter / Min Invalid | Statistics & Export → Summary | Ratio 1.0 | Ensemble file |
-| Ready / Comprehensive, CSV / XLSX | Export dialog | Ready, CSV | Ensemble columns and file type |
+| Assign Cycles | Dataset | — | Maps each loaded TIFF to Cycle 1 (reference), Cycle 2, …, and optional Protein TIFF |
+| Apply shading correction | Align Arrays | On | Runs CLAHE on each cycle's brightfield channel before alignment |
+| Align Ch | Align Arrays | `0` | Brightfield channel index used for alignment and bead finding |
+| Max Size | Align Arrays | `10000` | Square field size (pixels) |
+| Num Tiles | Align Arrays | `10` | Tile grid size for alignment |
+| Overlap | Align Arrays | `250` | Tile overlap in pixels |
+| NCC Thresh | Align Arrays | `0.70` | Minimum correlation before falling back to ITK registration |
+| Auto accept if all cycles above | Align Arrays | Off, `0.70` | Skips alignment preview when every cycle's lowest tile score clears this value |
+| **Decoder** | Bead Generation | **Heuristic `lr_v9`** | Selects decoding algorithm (`Heuristic lr_v9`, `StarDist + Voronoi`, `Legacy Watershed`) |
+| Filter Strictness | Bead Generation (`lr_v9`) | Balanced | Stage-2 abstention preset (`Balanced`, `Strict`, `More Beads`, `Permissive`) |
+| Area Multiplier | Bead Generation | `1.8` | Minimum brightfield object size kept during bead detection |
+| Model Path | Bead Generation (`StarDist`) | `model_5_400epoch` | Bundled StarDist model folder |
+| Guess Num Tiles | Bead Generation (`StarDist`) | On | Automatically chooses StarDist tile count |
+| Use StarDist for bead center detection | Bead Generation (`StarDist`) | Off | Uses StarDist instead of brightfield morphology for bead centers (slower) |
+| StarDist min probability | Bead Generation (`StarDist`) | `0.0` | Blank cutoff for `beads_stardist.csv` only |
+| Voronoi min intensity | Bead Generation (`StarDist`) | `0.0` | Blank cutoff for `beads_voronoi.csv` only |
+| Upload Protein Key | Statistics & Export → Summary | None | Optional CSV/XLSX key for per-protein counts and invalid rate |
+| Lower Invalid / Reset Filter (or Min Invalid) / Lower Filter | Statistics & Export → Summary | Auto | Live post-run strictness tuning (instant re-filtering without re-running decoding) |
+| Inspect & Crop Beads | Statistics & Export → Summary | — | Opens ROI Inspector to review invalid/filtered beads or draw include/exclude crop ROIs |
+| Ready / Comprehensive, CSV / XLSX | Export dialog | Ready, CSV | Output columns and file format for `beads_result` |
 
-Fixed settings: CLAHE clip limit 2.0 and tiles about 7 pixels wide. Alignment contrast uses the 50th to 99th percentile. Beads within 10 pixels of the border are removed. Fluorescence is scaled from the 1st to the 99.8th percentile. StarDist detection probability is 0.1 when a side is 2000 pixels or less, and 0.25 above that. Non-maximum suppression is 0.1. The ensemble uses a Voronoi color only when the winning intensity is at least 0.1.
+**Fixed defaults:** CLAHE clip limit `2.0` (~7 px tiles); alignment contrast 50th–99th percentile; beads within 10 px of image borders removed. For StarDist: fluorescence scaled 1st–99.8th percentile, detection probability `0.1` (`<= 2000 px`) or `0.25` (`> 2000 px`), NMS `0.1`, Voronoi ensemble intensity floor `0.1`.
+
+---
 
 ## Input
 
-Load one image per cycle and assign it with **Assign Cycles**. Cycle 1 is the reference brightfield and `cy0`. Cycle 2 is `cy1`.
+Load one multi-channel TIFF per cycle and map them with **Assign Cycles**. Cycle 1 is the reference brightfield and `cy0`; Cycle 2 is `cy1`, and so on.
 
-Each image has a reference channel, then the fluorescent channels. Color `0` is the first channel after the reference. Three fluorescent colors is usual. The protein key is optional and is only used for protein counts.
+Each image contains a reference brightfield channel (`Align Ch`, default `0`) followed by the fluorescence channels. Color `0` is the first fluorescence channel after the reference. The protein key CSV/XLSX is optional and is only used to compute protein counts and invalid rates in the Summary tab — decoding itself never uses protein keys.
 
-Fluorescence is loaded one channel at a time.
+Fluorescence channels are streamed one plane at a time to keep memory usage bounded on large or multi-cycle datasets.
+
+---
 
 ## Pipeline
 
-1. **Shading.** **Align to Reference** runs **Apply shading correction** on the reference channel of every cycle: 16-bit to 8-bit, CLAHE, back to 16-bit. Fluorescence is left unmodified.
+1. **Shading correction.** **Align to Reference** runs **Apply shading correction** on the reference brightfield channel of every cycle (16-bit → 8-bit → CLAHE → 16-bit). Fluorescence planes are untouched.
+2. **Alignment.** Brightfields are contrast-stretched and split into tiles. Each tile aligns via optical flow, falling back to feature matching (`< 0.5`) and ITK registration (`< NCC Thresh`). The resulting warp is applied to all channels and cropped to **Max Size**. Enable **Auto accept if all cycles above** to skip the manual preview dialog when every cycle's lowest tile score clears the threshold.
+3. **Bead detection.** Bead centers (`x`, `y`) are detected once on the Cycle 1 brightfield using **Area Multiplier** and reused across all cycles. Beads within 10 px of the border are dropped.
+4. **Color decoding (pluggable via `Decoder`).**
+   - **Heuristic `lr_v9` (Default):**
+     1. *Unsupervised chromatic shift alignment:* estimates sub-pixel per-channel filter-cube shifts `(dx, dy)` from isolated bright beads and aligns each plane with `cv2.warpAffine`.
+     2. *Local PSF & Exact-K 2.0 bleed subtraction:* fits per-tile radial PSF curves $K_c(r)$ and subtracts neighbor bleed-through across a 29-pixel disk using Numba-compiled kernels.
+     3. *Per-cycle probability scoring:* computes channel logits and softmax posterior probabilities (`cyN_confidence` in `[0, 1]`).
+     4. *Stage-2 abstention:* combines per-cycle margins with local optical quality features to compute an overall calibrated correctness probability (`bead_confidence` in `[0, 1]`). Beads below the strictness threshold are marked `255` (Filtered).
+     - Channel-count agnostic (arbitrary $C$), cycle-count agnostic (arbitrary $T$), and permutation-equivariant.
+     - See https://decoding-optimization-explainer.vercel.app for interactive visualizations and full benchmarks.
+   - **StarDist + Voronoi:** scores each normalized fluorescence plane with StarDist (`beads_stardist`), computes raw Voronoi cell medians (`beads_voronoi`), and combines single-channel StarDist calls with ratio-thresholded Voronoi rescues (`beads_result`).
+   - **Legacy Watershed:** original brightfield + intensity thresholding workflow.
 
-2. **Alignment.** Brightfields are contrast-stretched and split into tiles. Each tile is aligned with optical flow. If the match is below 0.5, feature matching is tried. If it is still below **NCC Thresh**, ITK registration is tried. The transform is applied to every channel. Accept the preview. Check **Auto accept if all cycles above** to skip the preview when every cycle's lowest tile score is at least the value next to that box. Later steps use this alignment, cropped to **Max Size**.
+---
 
-3. **Bead locations.** Found once, on the Cycle 1 brightfield. **Area multiplier** sets the smallest object kept. Beads within 10 pixels of the border are removed. The same locations are used for every cycle.
+## Output Files & Confidence Scores
 
-4. **StarDist.** Each aligned fluorescence channel is scaled to 0–1, normalized by percentile, and passed to the model. The value saved for a bead is that channel's cell probability. Voronoi uses the aligned pixel values before this normalization.
+Export writes `beads_result.csv` (or `.xlsx`). When using **StarDist + Voronoi**, export also writes the unfiltered StarDist and Voronoi call tables.
 
-5. **Calls.** The StarDist table is written from those probabilities. The ensemble keeps a StarDist color only when every cycle has exactly one channel, and uses Voronoi for the rest.
+- `x`, `y`: bead coordinates in pixels.
+- `cyN`: winning fluorescence color index (`0`, `1`, …) for cycle `N`, or `255` when filtered/blanked.
 
-## Output
+### Main Result — `beads_result.csv` / `beads_result.xlsx`
 
-Export writes all three tables. Choose CSV or XLSX in the dialog. **Ready** and **Comprehensive** change only the ensemble file.
-
-`x` and `y` are pixel positions. `cyN` is the color for that cycle. `255` means no color. Rows set to 255 still include their scores.
-
-### StarDist — `beads_stardist.csv`
-
-For each cycle, the color is the channel with the highest cell probability. **StarDist min probability** (0 to 1) affects this table only.
-
-| Column | Meaning |
+| Export Mode | Columns |
 | --- | --- |
-| `cyN` | Winning channel. `255` when every probability is 0, or the winner is below the cutoff. |
-| `cyN_confidence` | Winning probability. Still saved when the color is `255`. |
-| `cyN_p0`, `cyN_p1`, … | Probability of each fluorescent channel. |
+| **Ready** | `x`, `y`, `cy0`, `cy1`, … |
+| **Comprehensive** (`lr_v9`) | `x`, `y`, `cy0`, `cy1`, …, `cy0_confidence`, `cy1_confidence`, …, `bead_confidence` |
+| **Comprehensive** (`StarDist`) | `x`, `y`, `cy0`, `cy1`, …, `cy0_confidence`, `cy1_confidence`, … |
 
-### Voronoi — `beads_voronoi.csv`
+- **`cyN_confidence` (`lr_v9`):** Softmax posterior probability $p_{\max}^{(N)} \in [0, 1]$ of the winning color in cycle `N` (`0.0` for filtered beads).
+- **`bead_confidence` (`lr_v9`):** Calibrated Stage-2 bead correctness probability $\sigma(\text{abstain\_score}) \in [0, 1]$, preserved even on filtered beads so you can inspect borderline calls.
 
-For each cycle, the color is the channel with the highest raw median inside the bead's Voronoi cell. This includes beads that StarDist already called. **Voronoi min intensity** affects this table only. It uses the same units as `cyN_intensity`.
+#### Live Post-Run Tuning (Summary Tab)
 
-| Column | Meaning |
-| --- | --- |
-| `cyN` | Winning channel. `255` when every intensity is 0, or the winner is below the cutoff. |
-| `cyN_margin` | `(best - second) / (best + second)`. 0 when both are 0. 1 when only one channel has intensity. |
-| `cyN_intensity` | Raw median of the winning channel. |
-| `cyN_i0`, `cyN_i1`, … | Raw median of each fluorescent channel. |
+After bead generation finishes, you can adjust the filter tradeoff immediately without re-running decoding:
 
-### Ensemble — `beads_result.csv`
+- **Heuristic `lr_v9`:** adjusts the Stage-2 abstention threshold in steps of `0.25`. **Lower Invalid** tightens the filter; **Lower Filter** loosens it; **Reset Filter** restores the selected preset threshold.
+- **StarDist + Voronoi:** adjusts the Voronoi rescue ratio (`1.00–1.50` in steps of `0.05`). **Lower Invalid** raises the ratio; **Lower Filter** lowers it; **Min Invalid** reverts to pure StarDist calls.
 
-A bead keeps its StarDist colors only when every cycle has exactly one channel. Otherwise every cycle is `255`. Voronoi fills those beads when, in every cycle, the winning normalized intensity is at least 0.1 and the best-to-second ratio is at least the selected ratio.
+### Additional Tables (StarDist + Voronoi Only)
 
-The ratio goes from 1.0 to 1.5 in steps of 0.05, and applies to this file only. **Lower Invalid** raises it. **Lower Filter** lowers it. **Min Invalid** removes the Voronoi colors. The StarDist and Voronoi files stay as written.
+- **`beads_stardist.csv`** — Per-cycle argmax StarDist calls (`cyN`), winning probability (`cyN_confidence`), and every channel probability (`cyN_p0`, `cyN_p1`, …). Controlled by **StarDist min probability**.
+- **`beads_voronoi.csv`** — Per-cycle argmax Voronoi calls (`cyN`), margin `(best - second) / (best + second)` (`cyN_margin`), winning median intensity (`cyN_intensity`), and per-channel medians (`cyN_i0`, `cyN_i1`, …). Controlled by **Voronoi min intensity**.
+- **Excel export:** StarDist and Voronoi share `beads_calls.xlsx` (sheets `stardist` and `voronoi`) up to 1,048,575 rows; larger datasets fall back to CSV.
 
-**Ready** writes `x`, `y`, and `cyN`. **Comprehensive** also writes `cyN_confidence`.
+---
 
-### Excel
+## Adding a New Decoder
 
-StarDist and Voronoi share `beads_calls.xlsx` (sheets `stardist` and `voronoi`) when each table has at most 1,048,575 data rows. Larger tables are `beads_stardist.csv` and `beads_voronoi.csv`. The ensemble file is its own `beads_result.xlsx` or `beads_result.csv`.
+Bead decoding is decoupled from the GUI via the `decoders/` plugin registry. Registering a `DecoderSpec` automatically populates the **Decoder** dropdown, options panel, worker dispatch, and live post-run tuning controls without modifying `view/` or `viewmodel/`.
+
+See [docs/DECODERS.md](docs/DECODERS.md) for the full developer guide (`DecoderSpec`, `DecoderParam`, `PostFilter`, and output DataFrame contract).
+
+---
 
 ## Troubleshooting
 
 ### Smaller beads are missing
+Lower **Area Multiplier** below `1.8`. If beads are still missed, switch **Decoder** to **StarDist + Voronoi** and enable **Use StarDist for bead center detection** (slower; ignores **Area Multiplier**).
 
-Lower **Area multiplier** below 1.8.
+### First `lr_v9` run takes a few extra seconds
+`lr_v9` uses Numba `@njit` kernels with on-disk caching (`cache=True`). The very first run compiles the kernels; subsequent runs reuse the cached machine code.
 
-If beads are still missing, turn on **Use StarDist for bead center detection**. StarDist then finds the bead centers on the Cycle 1 brightfield, and also scores every fluorescent channel, so this takes longer. **Area multiplier** is ignored. Beads within 10 pixels of the border are still removed.
+### Packaging & `uv.lock`
+- Decoder weight JSONs live under `assets/decoders/` and are bundled automatically by PyInstaller (`datas = [('assets', 'assets')]`).
+- GitHub Actions runs `uv sync --frozen --extra build` followed by PyInstaller. Always keep `uv.lock` updated (`uv lock`) whenever modifying dependencies in `pyproject.toml`.
 
-## Root Layout
+---
 
-- `main.py`, `align_arrays.py`, `image_processing.py`, `utils.py`: core runtime modules.
-- `model/`, `view/`, `viewmodel/`: MVVM application code.
-- `tests/`: automated tests.
-- `assets/`: UI and packaged application assets.
-- `notebooks/`: exploratory and workflow notebooks.
-- `data/raw/`: input/reference datasets.
-- `data/results/`: generated outputs and result tables.
-- `tmp/`: local scratch/debug/cache artifacts.
+## Repository Layout
 
-## Keep Root Clean
-
-- Put new notebooks in `notebooks/`.
-- Put newly produced CSV/TIF outputs in `data/results/`.
-- Put ad-hoc debug files in `tmp/`.
+- `main.py`, `align_arrays.py`, `image_processing.py`, `utils.py`: core application & image processing modules.
+- `decoders/`: modular decoder registry (`registry.py`), contracts & `PostFilter` adapters (`base.py`), built-ins (`builtins.py`), and `lr_v9` cycle classifier (`heuristic_classifier.py`).
+- `heuristic_v8.py`, `heuristic_numba.py`: Numba-accelerated physics & Exact-K 2.0 scoring kernels for `lr_v9`.
+- `model/`, `view/`, `viewmodel/`: PyQt6 MVVM application layer.
+- `assets/`: packaged UI assets, StarDist models, and `assets/decoders/heuristic_lr_v9.json`.
+- `docs/`: architecture & developer documentation (`docs/DECODERS.md`).
+- `tests/`: unit, integration, and end-to-end tests.
+- `notebooks/`, `data/raw/`, `data/results/`, `tmp/`: exploratory notebooks, datasets, outputs, and local scratch files (keep root clean).
