@@ -82,122 +82,62 @@ def resource_path(relative_path):
     return os.path.join(os.path.abspath("."), relative_path)
 
 
+_SHADING_GRAY_LUT = np.arange(256, dtype=np.uint8).reshape(1, 256)
+_SHADING_L_LUT = cv2.cvtColor(
+    cv2.cvtColor(_SHADING_GRAY_LUT, cv2.COLOR_GRAY2BGR), cv2.COLOR_BGR2LAB
+)[0, :, 0].copy()
+_SHADING_INV_U8_LUT = cv2.cvtColor(
+    cv2.cvtColor(
+        np.stack(
+            [
+                np.arange(256, dtype=np.uint8),
+                np.full(256, 128, dtype=np.uint8),
+                np.full(256, 128, dtype=np.uint8),
+            ],
+            axis=1,
+        ).reshape(1, 256, 3),
+        cv2.COLOR_LAB2BGR,
+    ),
+    cv2.COLOR_BGR2GRAY,
+)[0].copy()
+
+
 def shading_correction(bright_layer_array):
     input_array = np.asarray(bright_layer_array)
-    print(
-        "[shading_correction] start "
-        f"shape={input_array.shape} dtype={input_array.dtype} ndim={input_array.ndim}"
-    )
-    if input_array.size > 0:
-        print(
-            "[shading_correction] input_range "
-            f"min={np.min(input_array)} max={np.max(input_array)}"
-        )
+    if input_array.size == 0:
+        return np.zeros(input_array.shape[:2], dtype=np.uint16)
+
+    if input_array.dtype == np.uint16:
+        u8 = (input_array // np.uint16(255)).astype(np.uint8)
     else:
-        print("[shading_correction] input is empty")
+        u8 = (input_array / 255.0).astype(np.uint8)
+    l_channel = cv2.LUT(u8, _SHADING_L_LUT)
+    del u8
 
-    bright_layer_array = cv2.cvtColor(
-        bright_layer_array, cv2.COLOR_GRAY2BGR
-    )  # convert into RGB image
-    print(
-        "[shading_correction] after_gray2bgr "
-        f"shape={bright_layer_array.shape} dtype={bright_layer_array.dtype}"
-    )
-    bright_layer_array = (bright_layer_array / 255).astype(
-        np.uint8
-    )  # convert from 16 uint to 8 bit
-    if bright_layer_array.size > 0:
-        print(
-            "[shading_correction] after_uint8_scale "
-            f"min={np.min(bright_layer_array)} max={np.max(bright_layer_array)}"
-        )
-    image = bright_layer_array
-    pixel_size = 7  # this is the size of little square to rescale the intensity
-    tile_size_n = int((image.shape[0]) / pixel_size)
-    print(
-        "[shading_correction] clahe_params "
-        f"pixel_size={pixel_size} tile_size_n={tile_size_n} image_shape={image.shape}"
-    )
-
-    def adjust_local_contrast(
-        image, clip_limit=2.0, tile_size=(tile_size_n, tile_size_n)
-    ):
-        print(
-            "[shading_correction] adjust_local_contrast "
-            f"clip_limit={clip_limit} tile_size={tile_size} "
-            f"image_shape={image.shape} image_dtype={image.dtype}"
-        )
-        try:
-            lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
-
-            l_channel, a_channel, b_channel = cv2.split(lab)
-
-            min_val, max_val = np.percentile(l_channel, (0, 100))
-            print(
-                "[shading_correction] l_channel_percentiles "
-                f"min={min_val} max={max_val} span={max_val - min_val}"
-            )
-
-            l_channel_scaled = np.array(
-                255 * (l_channel - min_val) / (max_val - min_val), dtype=np.uint8
-            )
-            if l_channel_scaled.size > 0:
-                print(
-                    "[shading_correction] l_channel_scaled_range "
-                    f"min={np.min(l_channel_scaled)} max={np.max(l_channel_scaled)}"
-                )
-
-            clahe = cv2.createCLAHE(clipLimit=clip_limit, tileGridSize=tile_size)
-            l_channel_clahe = clahe.apply(l_channel_scaled)
-            if l_channel_clahe.size > 0:
-                print(
-                    "[shading_correction] l_channel_clahe_range "
-                    f"min={np.min(l_channel_clahe)} max={np.max(l_channel_clahe)}"
-                )
-
-            lab = cv2.merge((l_channel_clahe, a_channel, b_channel))
-
-            result = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
-            print(
-                "[shading_correction] adjust_local_contrast_done "
-                f"result_shape={result.shape} result_dtype={result.dtype}"
-            )
-
-            return result
-        except Exception as e:
-            print(
-                "[shading_correction] adjust_local_contrast_error "
-                f"type={type(e).__name__} message={e}"
-            )
-            print(
-                "[shading_correction] adjust_local_contrast_context "
-                f"tile_size={tile_size} image_shape={image.shape}"
-            )
-            raise
-
-    # Adjust local contrast
-    adjusted_image = adjust_local_contrast(image)
-
-    # convert into one layer output
-    converted_image = cv2.cvtColor(adjusted_image, cv2.COLOR_BGR2GRAY)
-    converted_image = converted_image.astype(np.uint16)
-    converted_image = to_uint16(converted_image * 256)
-    if converted_image.size > 0:
-        print(
-            "[shading_correction] done "
-            f"shape={converted_image.shape} dtype={converted_image.dtype} "
-            f"min={np.min(converted_image)} max={np.max(converted_image)}"
-        )
+    min_val, max_val, _, _ = cv2.minMaxLoc(l_channel)
+    if max_val > min_val:
+        scale_lut = (
+            255.0
+            * (np.arange(256, dtype=np.float64) - float(min_val))
+            / float(max_val - min_val)
+        ).astype(np.uint8)
+        l_channel_scaled = cv2.LUT(l_channel, scale_lut)
     else:
-        print("[shading_correction] done with empty output")
+        l_channel_scaled = np.zeros_like(l_channel, dtype=np.uint8)
 
-    # Display original and adjusted images
-    # cv2.imshow('Original', image)
-    # cv2.imshow('Adjusted', adjusted_image)
-    # tifffile.imwrite('Original.tif', image)
-    # tifffile.imwrite('converted_image.tif', converted_image)
+    del l_channel
+    pixel_size = 7
+    tile_size_n = max(1, int(input_array.shape[0] / pixel_size))
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(tile_size_n, tile_size_n))
+    l_channel_clahe = clahe.apply(l_channel_scaled)
+    del l_channel_scaled
 
-    return converted_image
+    gray_u8 = cv2.LUT(l_channel_clahe, _SHADING_INV_U8_LUT)
+    del l_channel_clahe
+    out = gray_u8.astype(np.uint16)
+    del gray_u8
+    np.multiply(out, np.uint16(256), out=out)
+    return out
 
 
 def get_memory_usage_mb():

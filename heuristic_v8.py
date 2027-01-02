@@ -16,6 +16,7 @@ from typing import Sequence
 
 import cv2
 import numpy as np
+import psutil
 from numba import njit, prange
 from scipy.spatial import cKDTree
 
@@ -176,9 +177,17 @@ def _qnorm_fast(values: np.ndarray, qlo: float = 15.0, qhi: float = 88.0) -> np.
     return ((arr - np.float32(lo)) * np.float32(inv_span)).astype(np.float32, copy=False)
 
 
-def _fit_gmm_params(arr: np.ndarray, prior_on: float = 0.25, n_iter: int = 12):
-    step = max(arr.size // 12000, 1)
-    s = np.asarray(arr[::step], dtype=np.float64)
+def _fit_gmm_params(
+    arr: np.ndarray,
+    prior_on: float = 0.25,
+    n_iter: int = 12,
+    already_strided: bool = False,
+):
+    if already_strided:
+        s = np.asarray(arr, dtype=np.float64)
+    else:
+        step = max(arr.size // 12000, 1)
+        s = np.asarray(arr[::step], dtype=np.float64)
     if float(np.var(s)) < 1e-10:
         return None
     mu0 = float(np.percentile(s, max(100.0 * (1.0 - prior_on) * 0.5, 5.0)))
@@ -277,23 +286,39 @@ def _estimate_chromatic_shift_fast(
 
 
 def _align_plane_chromatic(
-    pl: np.ndarray, xy32: np.ndarray, xi: np.ndarray, yi: np.ndarray, ni16: np.ndarray
+    pl: np.ndarray,
+    xy32: np.ndarray,
+    xi: np.ndarray,
+    yi: np.ndarray,
+    ni16: np.ndarray,
+    has_zero_border_override: bool | None = None,
+    pad_src: np.ndarray | None = None,
+    pad_top: int = 0,
 ) -> np.ndarray:
     dx, dy = _estimate_chromatic_shift_fast(pl, xy32, xi, yi, ni16)
     if dx * dx + dy * dy < 0.0025:
         return pl
     h, w = pl.shape
-    st = max(min(h, w) // 128, 1)
-    has_zero_border = (
-        float(pl[0, ::st].min()) <= 0.0
-        or float(pl[h - 1, ::st].min()) <= 0.0
-        or float(pl[::st, 0].min()) <= 0.0
-        or float(pl[::st, w - 1].min()) <= 0.0
-    )
+    if has_zero_border_override is None:
+        st = max(min(h, w) // 128, 1)
+        has_zero_border = (
+            float(pl[0, ::st].min()) <= 0.0
+            or float(pl[h - 1, ::st].min()) <= 0.0
+            or float(pl[::st, 0].min()) <= 0.0
+            or float(pl[::st, w - 1].min()) <= 0.0
+        )
+    else:
+        has_zero_border = bool(has_zero_border_override)
     M = np.array([[1.0, 0.0, -dx], [0.0, 1.0, -dy]], dtype=np.float32)
-    if has_zero_border:
-        return cv2.warpAffine(pl, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
-    return cv2.warpAffine(pl, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    src = pad_src if pad_src is not None else pl
+    sh, sw = src.shape
+    border_mode = cv2.BORDER_CONSTANT if has_zero_border else cv2.BORDER_REPLICATE
+    warped = cv2.warpAffine(
+        src, M, (sw, sh), flags=cv2.INTER_LINEAR, borderMode=border_mode, borderValue=0
+    )
+    if pad_src is not None and (pad_top > 0 or sh > h):
+        return np.ascontiguousarray(warped[pad_top : pad_top + h, :])
+    return warped
 
 
 def _debleed_nb(raw_sig, nbr_sum, grid_n, cell_groups, off_mask=None, shrink=250.0, max_beta=0.95):
@@ -314,13 +339,13 @@ def _debleed_nb(raw_sig, nbr_sum, grid_n, cell_groups, off_mask=None, shrink=250
     if grid_n <= 1 or cell_groups is None:
         bl = (beta_g * nbr_sum).astype(np.float32)
         return (raw_sig - bl).astype(np.float32), bl, np.full(n, beta_g, dtype=np.float32)
-    order, offsets, fu, fv, b_idx, _ = cell_groups
+    order, offsets, fu, fv, b_idx, grid_nx = cell_groups
     dummy_off = off_mask if has_off else np.zeros(1, dtype=np.bool_)
     bg = _hnb.fit_beta_grid_nb(
         raw_sig, nbr_sum, order, offsets, has_off, dummy_off,
-        np.float32(beta_g), grid_n, np.float32(shrink), np.float32(max_beta),
+        np.float32(beta_g), grid_nx, np.float32(shrink), np.float32(max_beta),
     )
-    return _hnb.apply_debleed_grid_nb(raw_sig, nbr_sum, bg, grid_n, b_idx, fu, fv)
+    return _hnb.apply_debleed_grid_nb(raw_sig, nbr_sum, bg, grid_nx, b_idx, fu, fv)
 
 
 def _v4s_grid_size(h: int, w: int, grid_n: int | None = None) -> int:
@@ -329,24 +354,28 @@ def _v4s_grid_size(h: int, w: int, grid_n: int | None = None) -> int:
     return int(np.clip(round(max(h, w) / 600.0), 6, 20))
 
 
-def _build_cell_groups(xy: np.ndarray, h: int, w: int, grid_n: int):
-    cell_h = max(h / float(grid_n), 1.0)
-    cell_w = max(w / float(grid_n), 1.0)
-    gx_i = np.clip((xy[:, 0] / cell_w).astype(np.int32), 0, grid_n - 1)
-    gy_i = np.clip((xy[:, 1] / cell_h).astype(np.int32), 0, grid_n - 1)
-    cell_id = gy_i * grid_n + gx_i
+def _build_cell_groups(xy: np.ndarray, h: int, w: int, grid_n: int, grid_ny: int | None = None):
+    g_nx = int(grid_n)
+    g_ny = int(grid_n if grid_ny is None else grid_ny)
+    if g_nx < 2 or g_ny < 2:
+        return None
+    cell_h = max(h / float(g_ny), 1.0)
+    cell_w = max(w / float(g_nx), 1.0)
+    gx_i = np.clip((xy[:, 0] / cell_w).astype(np.int32), 0, g_nx - 1)
+    gy_i = np.clip((xy[:, 1] / cell_h).astype(np.int32), 0, g_ny - 1)
+    cell_id = gy_i * g_nx + gx_i
     order = np.argsort(cell_id, kind="mergesort")
-    counts = np.bincount(cell_id, minlength=grid_n * grid_n)
-    offsets = np.zeros(grid_n * grid_n + 1, dtype=np.int64)
+    counts = np.bincount(cell_id, minlength=g_ny * g_nx)
+    offsets = np.zeros(g_ny * g_nx + 1, dtype=np.int64)
     np.cumsum(counts, out=offsets[1:])
-    u = np.clip(xy[:, 0] / cell_w - 0.5, 0.0, grid_n - 1.0001).astype(np.float32)
-    v = np.clip(xy[:, 1] / cell_h - 0.5, 0.0, grid_n - 1.0001).astype(np.float32)
+    u = np.clip(xy[:, 0] / cell_w - 0.5, 0.0, g_nx - 1.0001).astype(np.float32)
+    v = np.clip(xy[:, 1] / cell_h - 0.5, 0.0, g_ny - 1.0001).astype(np.float32)
     u0 = np.floor(u).astype(np.int32)
     v0 = np.floor(v).astype(np.int32)
     fu = u - u0
     fv = v - v0
-    b_idx = v0 * grid_n + u0
-    return order, offsets, fu, fv, b_idx, grid_n
+    b_idx = v0 * g_nx + u0
+    return order, offsets, fu, fv, b_idx, g_nx
 
 
 _R_GRID = np.array(
@@ -941,14 +970,17 @@ def _recover_saturated_donors_nb(
 
 @njit(parallel=True, cache=True)
 def _fused_disk29_physics_nb(
-    pl, bg_v, xy, ni, w_nbr, a_sol, a_soft, is_sat_arr, luts_r2, tile_id, dx29, dy29, idx3x3, hx8, hy8
+    pl, bg_v, xy, ni, w_nbr, a_sol, a_soft, is_sat_arr, luts_r2, tile_id, dx29, dy29, idx3x3, hx8, hy8,
+    i0: int = 0, step: int = 1, count: int = -1,
 ):
     """Fused 29-px disk + 8-pt halo physics with active-neighbor compaction & zero-sqrt r^2 LUT."""
     h, w = pl.shape
     n, k = ni.shape
-    out = np.empty((n, 26), dtype=np.float32)
+    m_out = n if count < 0 else count
+    out = np.empty((m_out, 26), dtype=np.float32)
     k_use = k if k <= 16 else 16
-    for i in prange(n):
+    for idx_o in prange(m_out):
+        i = i0 + idx_o * step
         tid = tile_id[i]
         xc = xy[i, 0]
         yc = xy[i, 1]
@@ -1250,33 +1282,46 @@ def _fused_disk29_physics_nb(
         if sat_bl_frac > np.float32(1.0):
             sat_bl_frac = np.float32(1.0)
 
-        out[i, 0] = a_signed
-        out[i, 1] = a_soft_s
-        out[i, 2] = a_fit
-        out[i, 3] = a_irls
-        out[i, 4] = a_asym
-        out[i, 5] = cfar3
-        out[i, 6] = cfar6_29
-        out[i, 7] = rfar3
-        out[i, 8] = cmin3
-        out[i, 9] = cp2
-        out[i, 10] = cmed3
-        out[i, 11] = cp20_29
-        out[i, 12] = cp50_29
-        out[i, 13] = bg_halo
-        out[i, 14] = fit_r
-        out[i, 15] = min(fit_nrmse, np.float32(6.0))
-        out[i, 16] = min(fit_mae_pos, np.float32(6.0))
-        out[i, 17] = min(fit_mae_neg, np.float32(6.0))
-        out[i, 18] = min(c_mag, np.float32(4.0))
-        out[i, 19] = max(min(c_dot_bl, np.float32(4.0)), np.float32(-4.0))
-        out[i, 20] = max(min(c_bowl29, np.float32(3.0)), np.float32(-3.0))
-        out[i, 21] = csl3
-        out[i, 22] = far_near
-        out[i, 23] = surv_far
-        out[i, 24] = sigma_bl
-        out[i, 25] = sat_bl_frac
+        out[idx_o, 0] = a_signed
+        out[idx_o, 1] = a_soft_s
+        out[idx_o, 2] = a_fit
+        out[idx_o, 3] = a_irls
+        out[idx_o, 4] = a_asym
+        out[idx_o, 5] = cfar3
+        out[idx_o, 6] = cfar6_29
+        out[idx_o, 7] = rfar3
+        out[idx_o, 8] = cmin3
+        out[idx_o, 9] = cp2
+        out[idx_o, 10] = cmed3
+        out[idx_o, 11] = cp20_29
+        out[idx_o, 12] = cp50_29
+        out[idx_o, 13] = bg_halo
+        out[idx_o, 14] = fit_r
+        out[idx_o, 15] = min(fit_nrmse, np.float32(6.0))
+        out[idx_o, 16] = min(fit_mae_pos, np.float32(6.0))
+        out[idx_o, 17] = min(fit_mae_neg, np.float32(6.0))
+        out[idx_o, 18] = min(c_mag, np.float32(4.0))
+        out[idx_o, 19] = max(min(c_dot_bl, np.float32(4.0)), np.float32(-4.0))
+        out[idx_o, 20] = max(min(c_bowl29, np.float32(3.0)), np.float32(-3.0))
+        out[idx_o, 21] = csl3
+        out[idx_o, 22] = far_near
+        out[idx_o, 23] = surv_far
+        out[idx_o, 24] = sigma_bl
+        out[idx_o, 25] = sat_bl_frac
     return out
+
+
+@njit(inline="always")
+def _f32_to_bf16(x):
+    bits = np.float32(x).view(np.uint32)
+    lsb = (bits >> np.uint32(16)) & np.uint32(1)
+    bits = np.uint32(bits + np.uint32(0x7FFF) + lsb)
+    return np.uint16(bits >> np.uint32(16))
+
+
+@njit(inline="always")
+def _bf16_to_f32(u):
+    return np.uint32(np.uint32(u) << np.uint32(16)).view(np.float32)
 
 
 @njit(parallel=True, cache=True)
@@ -1300,7 +1345,7 @@ def _fused_score_v8_inline_nb(
     n_key = len(key_idx)
     n_unc = len(unc_idx)
     use_marg = n_channels >= 2
-    ch_u16 = np.uint16(ch_idx)
+    ch_a1 = np.uint8(ch_idx) if n_channels <= 255 else np.uint16(ch_idx)
     for i in prange(n):
         f = np.empty(214, dtype=np.float32)
         ldm = llr_dm[i]
@@ -1642,15 +1687,16 @@ def _fused_score_v8_inline_nb(
         r_acc = np.float32(0.0)
         m_acc = np.float32(0.0)
         if ch_idx == 0:
+            neg_inf_bf16 = _f32_to_bf16(np.float32(-1e30))
             for k in range(n_key):
                 val = f[key_idx[k]]
                 r_acc += w_rel[k] * val
                 wm = w_marg[k]
                 if use_marg and wm != np.float32(0.0):
                     m_acc += wm * val
-                    top1[i, k] = val
-                    top2[i, k] = np.float32(-1e30)
-                    arg1[i, k] = np.uint16(0)
+                    top1[i, k] = _f32_to_bf16(val)
+                    top2[i, k] = neg_inf_bf16
+                    arg1[i, k] = 0
         else:
             for k in range(n_key):
                 val = f[key_idx[k]]
@@ -1658,29 +1704,30 @@ def _fused_score_v8_inline_nb(
                 wm = w_marg[k]
                 if use_marg and wm != np.float32(0.0):
                     m_acc += wm * val
-                    t1 = top1[i, k]
+                    t1_u = top1[i, k]
+                    t1 = _bf16_to_f32(t1_u)
                     if val > t1:
-                        top2[i, k] = t1
-                        top1[i, k] = val
-                        arg1[i, k] = ch_u16
-                    elif val > top2[i, k]:
-                        top2[i, k] = val
+                        top2[i, k] = t1_u
+                        top1[i, k] = _f32_to_bf16(val)
+                        arg1[i, k] = ch_a1
+                    elif val > _bf16_to_f32(top2[i, k]):
+                        top2[i, k] = _f32_to_bf16(val)
 
         logits[i, ch_idx] = acc + r_acc + m_acc
         r_sum[i, ch_idx] = r_acc
 
-        temp_ctx_nc8[i, ch_idx, 0] = sl
-        temp_ctx_nc8[i, ch_idx, 1] = bleed_frac_m[i]
-        temp_ctx_nc8[i, ch_idx, 2] = bx
-        temp_ctx_nc8[i, ch_idx, 3] = sh
-        temp_ctx_nc8[i, ch_idx, 4] = sat_nbr[i]
-        temp_ctx_nc8[i, ch_idx, 5] = log_nbr_bg[i]
-        temp_ctx_nc8[i, ch_idx, 6] = b35
-        temp_ctx_nc8[i, ch_idx, 7] = d1i
+        temp_ctx_nc8[i, ch_idx, 0] = _f32_to_bf16(sl)
+        temp_ctx_nc8[i, ch_idx, 1] = _f32_to_bf16(bleed_frac_m[i])
+        temp_ctx_nc8[i, ch_idx, 2] = _f32_to_bf16(bx)
+        temp_ctx_nc8[i, ch_idx, 3] = _f32_to_bf16(sh)
+        temp_ctx_nc8[i, ch_idx, 4] = _f32_to_bf16(sat_nbr[i])
+        temp_ctx_nc8[i, ch_idx, 5] = _f32_to_bf16(log_nbr_bg[i])
+        temp_ctx_nc8[i, ch_idx, 6] = _f32_to_bf16(b35)
+        temp_ctx_nc8[i, ch_idx, 7] = _f32_to_bf16(d1i)
 
         if want_unc:
             for u in range(n_unc):
-                unc_all[i, ch_idx, u] = f[unc_idx[u]]
+                unc_all[i, ch_idx, u] = _f32_to_bf16(f[unc_idx[u]])
 
 
 @njit(parallel=True, cache=True)
@@ -1707,8 +1754,8 @@ def _finalize_rel_marg_temp_nb(
         for k in range(n_key):
             wm = w_marg[k]
             if wm != np.float32(0.0):
-                t1 = top1[i, k]
-                t2 = top2[i, k]
+                t1 = _bf16_to_f32(top1[i, k])
+                t2 = _bf16_to_f32(top2[i, k])
                 sum_t1 += wm * t1
                 logits[i, arg1[i, k]] += wm * (t1 - t2)
 
@@ -1747,7 +1794,7 @@ def _finalize_rel_marg_temp_nb(
                     continue
                 sl = slots[j]
                 cl = np.float32(clips[j])
-                v = (md if j < 8 else mq) * temp_ctx_nc8[i, c, sl]
+                v = (md if j < 8 else mq) * _bf16_to_f32(temp_ctx_nc8[i, c, sl])
                 if v < -cl:
                     v = -cl
                 elif v > cl:
@@ -1780,22 +1827,76 @@ def _gather_unc_top12_nb(logits, unc_all, want_top2):
         if n_ch < 2:
             b2 = b1
         for j in range(n_unc):
-            val1 = unc_all[i, b1, j]
+            val1 = _bf16_to_f32(unc_all[i, b1, j])
             u1[i, j] = val1 if math.isfinite(val1) else np.float32(0.0)
             if want_top2:
-                val2 = unc_all[i, b2, j]
+                val2 = _bf16_to_f32(unc_all[i, b2, j])
                 u2[i, j] = val2 if math.isfinite(val2) else np.float32(0.0)
     return u1, u2
 
 
-def score_cycle_v8_logits(
+def _available_headroom_bytes() -> int:
+    avail_phys = int(psutil.virtual_memory().available)
+    if sys.platform != "win32":
+        return avail_phys
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _PerfInfo(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD),
+                ("CommitTotal", ctypes.c_size_t),
+                ("CommitLimit", ctypes.c_size_t),
+                ("CommitPeak", ctypes.c_size_t),
+                ("PhysicalTotal", ctypes.c_size_t),
+                ("PhysicalAvailable", ctypes.c_size_t),
+                ("SystemCache", ctypes.c_size_t),
+                ("KernelTotal", ctypes.c_size_t),
+                ("KernelPaged", ctypes.c_size_t),
+                ("KernelNonpaged", ctypes.c_size_t),
+                ("PageSize", ctypes.c_size_t),
+                ("HandleCount", wintypes.DWORD),
+                ("ProcessCount", wintypes.DWORD),
+                ("ThreadCount", wintypes.DWORD),
+            ]
+
+        pi = _PerfInfo()
+        pi.cb = ctypes.sizeof(pi)
+        if ctypes.windll.psapi.GetPerformanceInfo(ctypes.byref(pi), pi.cb):
+            rem_commit = max(0, int(pi.CommitLimit - pi.CommitTotal)) * int(pi.PageSize)
+            return min(avail_phys, rem_commit)
+    except Exception:
+        pass
+    return avail_phys
+
+
+def _query_kdtree_chunked(xy: np.ndarray, k_use: int, chunk_size: int = 250_000):
+    n = len(xy)
+    nd16 = np.empty((n, k_use), dtype=np.float32)
+    ni16 = np.empty((n, k_use), dtype=np.int32)
+    tree = cKDTree(xy)
+    for i0 in range(0, n, chunk_size):
+        i1 = min(n, i0 + chunk_size)
+        nd_c, ni_c = tree.query(xy[i0:i1], k=k_use + 1, workers=-1)
+        nd16[i0:i1] = nd_c[:, 1:]
+        ni16[i0:i1] = ni_c[:, 1:]
+    return nd16, ni16
+
+
+def _score_cycle_v8_logits_core(
     planes: Sequence[np.ndarray],
     xy: np.ndarray,
     grid_n: int | None = None,
+    grid_ny: int | None = None,
     return_dead_mask: bool = False,
     return_unc: bool = False,
     geom_cache: dict | None = None,
+    cache_key=None,
+    store_in_cache: bool = True,
     version: str = "lr_v8",
+    zero_borders: list[bool] | None = None,
+    pad_planes: list[tuple[np.ndarray, int]] | None = None,
 ):
     model = load_v8_model(version)
     want_top2 = model["abstain_type"] == "logistic_regression_oof_v9"
@@ -1813,50 +1914,40 @@ def score_cycle_v8_logits(
 
     h, w = planes[0].shape[:2]
     eff_grid = _v4s_grid_size(h, w, grid_n=grid_n)
+    eff_grid_ny = eff_grid if grid_ny is None else int(grid_ny)
     k_use = min(16, max(n_beads - 1, 0))
-    cache_key = ("v8", h, w, eff_grid, n_beads)
+    if cache_key is None:
+        cache_key = ("v8_lean", h, w, eff_grid, eff_grid_ny, n_beads)
+
     if geom_cache is not None and cache_key in geom_cache:
-        (
-            xy32, xi, yi, ni16, nd16, nbr_idx, ni6,
-            ux, uy, d1, ux6, uy6, ww30_6, ww45_6, ww_exp, cell_groups, tile_cache,
-        ) = geom_cache[cache_key]
+        xy32, xi, yi, ni16, nd16, ux, uy, d1, cell_groups, tile_cache = geom_cache[cache_key]
     else:
         tile_cache = {}
         xy32 = np.ascontiguousarray(xy, dtype=np.float32)
         xi = np.clip(np.rint(xy[:, 0]).astype(np.int32), 0, w - 1)
         yi = np.clip(np.rint(xy[:, 1]).astype(np.int32), 0, h - 1)
         if k_use > 0:
-            nd, ni = cKDTree(xy).query(xy, k=k_use + 1, workers=-1)
-            nd16 = np.ascontiguousarray(nd[:, 1:].astype(np.float32))
-            ni16 = np.ascontiguousarray(ni[:, 1:].astype(np.int32))
-            k12 = min(12, k_use)
-            k6 = min(6, k_use)
-            nbr_idx = np.ascontiguousarray(ni16[:, :k12])
-            nbr_d = np.ascontiguousarray(nd16[:, :k12])
-            ni6 = np.ascontiguousarray(ni16[:, :k6])
-            nd6 = np.ascontiguousarray(nd16[:, :k6])
-            ux, uy, d1, ux6, uy6, ww30_6, ww45_6, ww_exp = _hnb.geom_nb(xy, ni6, nd6, nbr_d)
-            cell_groups = _build_cell_groups(xy, h, w, eff_grid) if (eff_grid > 1 and n_beads >= 200) else None
+            nd16, ni16 = _query_kdtree_chunked(xy, k_use)
+            ux, uy, d1 = _hnb.geom_lean_nb(xy, ni16, nd16)
+            cell_groups = (
+                _build_cell_groups(xy, h, w, eff_grid, grid_ny=eff_grid_ny)
+                if (eff_grid > 1 and eff_grid_ny > 1 and n_beads >= 200)
+                else None
+            )
         else:
             nd16 = np.zeros((n_beads, 0), dtype=np.float32)
             ni16 = np.zeros((n_beads, 0), dtype=np.int32)
-            nbr_idx = ni16
-            ni6 = ni16
             ux = np.zeros((n_beads,), dtype=np.float32)
             uy = np.zeros((n_beads,), dtype=np.float32)
             d1 = np.full((n_beads,), 1.0, dtype=np.float32)
-            ux6 = np.zeros((n_beads, 0), dtype=np.float32)
-            uy6 = np.zeros((n_beads, 0), dtype=np.float32)
-            ww30_6 = np.zeros((n_beads, 0), dtype=np.float32)
-            ww45_6 = np.zeros((n_beads, 0), dtype=np.float32)
-            ww_exp = np.zeros((n_beads, 0), dtype=np.float32)
             cell_groups = None
-        if geom_cache is not None:
+        if geom_cache is not None and store_in_cache:
             geom_cache[cache_key] = (
-                xy32, xi, yi, ni16, nd16, nbr_idx, ni6,
-                ux, uy, d1, ux6, uy6, ww30_6, ww45_6, ww_exp, cell_groups, tile_cache,
+                xy32, xi, yi, ni16, nd16, ux, uy, d1, cell_groups, tile_cache
             )
 
+    k12 = min(12, k_use)
+    k6 = min(6, k_use)
     n_key = model["n_key"]
     n_unc = model["n_unc"]
     w_base = model["w_base"]
@@ -1874,19 +1965,20 @@ def score_cycle_v8_logits(
     o35_y, o35_x, w35 = _ring_offsets(3.5, 5.5)
     prior_on = 1.0 / max(n_channels, 1)
 
+    arg_dtype = np.uint8 if n_channels <= 255 else np.uint16
     logits = np.empty((n_beads, n_channels), dtype=np.float32)
     r_sum = np.empty((n_beads, n_channels), dtype=np.float32)
-    top1 = np.empty((n_beads, n_key), dtype=np.float32)
-    top2 = np.empty((n_beads, n_key), dtype=np.float32)
-    arg1 = np.empty((n_beads, n_key), dtype=np.uint16)
+    top1 = np.empty((n_beads, n_key), dtype=np.uint16)
+    top2 = np.empty((n_beads, n_key), dtype=np.uint16)
+    arg1 = np.empty((n_beads, n_key), dtype=arg_dtype)
     unc_all = (
-        np.empty((n_beads, n_channels, n_unc), dtype=np.float32)
+        np.empty((n_beads, n_channels, n_unc), dtype=np.uint16)
         if return_unc
-        else np.empty((1, 1, 1), dtype=np.float32)
+        else np.empty((1, 1, 1), dtype=np.uint16)
     )
     dmw_nc = np.empty((n_beads, n_channels), dtype=np.float32)
     q12_nc = np.empty((n_beads, n_channels), dtype=np.float32)
-    temp_ctx_nc8 = np.empty((n_beads, n_channels, 8), dtype=np.float32)
+    temp_ctx_nc8 = np.empty((n_beads, n_channels, 8), dtype=np.uint16)
     zero_ch_count = np.zeros(n_beads, dtype=np.int16)
 
     def _gmm(arr):
@@ -1904,12 +1996,30 @@ def score_cycle_v8_logits(
 
     ek_gmm_rows = (0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17)
     ek_qn_rows = (3, 4, 5, 6, 10, 9, 8, 12, 14, 16, 17)
+    inv30 = np.float32(-0.5 / 9.0)
+    inv45 = np.float32(-0.5 / 20.25)
 
     for ch_idx, raw_plane in enumerate(planes):
-        if raw_plane.dtype not in (np.uint16, np.float32):
+        if isinstance(raw_plane, np.memmap):
+            raw_plane = np.array(raw_plane, copy=True)
+        elif raw_plane.dtype not in (np.uint16, np.float32):
             raw_plane = np.asarray(raw_plane, dtype=np.float32)
         if do_chromatic:
-            raw_plane = _align_plane_chromatic(raw_plane, xy32, xi, yi, ni16)
+            zb_ov = None if zero_borders is None else zero_borders[ch_idx]
+            p_src = None if pad_planes is None else pad_planes[ch_idx][0]
+            p_top = 0 if pad_planes is None else pad_planes[ch_idx][1]
+            if p_src is not None and p_src.dtype not in (np.uint16, np.float32):
+                p_src = np.asarray(p_src, dtype=np.float32)
+            raw_plane = _align_plane_chromatic(
+                raw_plane,
+                xy32,
+                xi,
+                yi,
+                ni16,
+                has_zero_border_override=zb_ov,
+                pad_src=p_src,
+                pad_top=p_top,
+            )
         is_u16 = raw_plane.dtype == np.uint16
         bg_g, sg = _hnb.fill_grids_nb(raw_plane, 128, _LOG1P_U16, is_u16)
         gh, gw = bg_g.shape
@@ -1927,16 +2037,36 @@ def score_cycle_v8_logits(
         )
         zero_ch_count += v_min3 <= 0.0
         sharp = _qnorm_fast(sh_r)
+        del sh_r
 
         (
             l_bg, l_c, l_min3, l_min3_x, l_max3, grad_nn,
             exc_c, exc_m, lc_bg, lm_bg, l01_bg, l12_35,
         ) = _v7_prep_nb(bg_v, v_c, v_min3, v_min3_x, v_max3, l_01, l_12, l_35, gx, gy, ux, uy)
+        del v_min3_x
 
-        if ni6.shape[1] > 0 and n_beads >= 200:
-            deb_c, _, _ = _debleed_nb(exc_c, _hnb.nbr_sum_nb(exc_c, ni6, ww30_6), eff_grid, cell_groups, max_beta=0.85)
-            deb_m, _, beta_xy = _debleed_nb(exc_m, _hnb.nbr_sum_nb(exc_m, ni6, ww30_6), eff_grid, cell_groups, max_beta=0.85)
-            deb_mw, _, _ = _debleed_nb(deb_m, _hnb.nbr_sum_nb(np.maximum(deb_m, 0.0), ni6, ww45_6), eff_grid, cell_groups, max_beta=0.85)
+        if k6 > 0 and n_beads >= 200:
+            deb_c, _, _ = _debleed_nb(
+                exc_c,
+                _hnb.nbr_sum_gauss_nb(exc_c, ni16, nd16, k6, inv30),
+                eff_grid,
+                cell_groups,
+                max_beta=0.85,
+            )
+            deb_m, _, beta_xy = _debleed_nb(
+                exc_m,
+                _hnb.nbr_sum_gauss_nb(exc_m, ni16, nd16, k6, inv30),
+                eff_grid,
+                cell_groups,
+                max_beta=0.85,
+            )
+            deb_mw, _, _ = _debleed_nb(
+                deb_m,
+                _hnb.nbr_sum_gauss_nb(np.maximum(deb_m, 0.0), ni16, nd16, k6, inv45),
+                eff_grid,
+                cell_groups,
+                max_beta=0.85,
+            )
         else:
             deb_c = exc_c
             deb_m = exc_m
@@ -1955,18 +2085,30 @@ def score_cycle_v8_logits(
 
         off_m1 = llr_dmw < -1.0
         p_on1 = (1.0 / (1.0 + np.exp(-np.clip(llr_dmw, -15.0, 15.0)))).astype(np.float32)
-        if nbr_idx.shape[1] > 0 and n_beads >= 200:
+        if k12 > 0 and n_beads >= 200:
             dcm = np.maximum(p_on1 * np.maximum(deb_mw, 0.0), 0.0)
             dcc = np.maximum(p_on1 * exc_c, 0.0)
-            deb_m_2p, bl_m_2p, _ = _debleed_nb(exc_m, _hnb.nbr_sum_nb(dcm, nbr_idx, ww_exp), eff_grid, cell_groups, off_mask=off_m1)
-            deb_c_2p, bl_c_2p, _ = _debleed_nb(exc_c, _hnb.nbr_sum_nb(dcc, nbr_idx, ww_exp), eff_grid, cell_groups, off_mask=off_m1)
+            deb_m_2p, bl_m_2p, _ = _debleed_nb(
+                exc_m,
+                _hnb.nbr_sum_exp_nb(dcm, ni16, nd16, k12),
+                eff_grid,
+                cell_groups,
+                off_mask=off_m1,
+            )
+            deb_c_2p, bl_c_2p, _ = _debleed_nb(
+                exc_c,
+                _hnb.nbr_sum_exp_nb(dcc, ni16, nd16, k12),
+                eff_grid,
+                cell_groups,
+                off_mask=off_m1,
+            )
             del dcm, dcc
         else:
             deb_m_2p = exc_m
             bl_m_2p = np.zeros(n_beads, dtype=np.float32)
             deb_c_2p = exc_c
             bl_c_2p = np.zeros(n_beads, dtype=np.float32)
-        del off_m1
+        del off_m1, deb_mw
 
         (
             s_dm_2p, s_dc_2p, s_snr_c, s_snr_m,
@@ -1976,7 +2118,7 @@ def score_cycle_v8_logits(
             bg_v, v_c, v_min3, v_max3, l_bg, l_c, l_min3, l_max3, l_23, l_35,
             exc_c, exc_m, deb_c_2p, bl_c_2p, deb_m_2p, bl_m_2p,
         )
-        del deb_m_2p, bl_m_2p, deb_c_2p, bl_c_2p
+        del deb_m_2p, bl_m_2p, deb_c_2p, bl_c_2p, v_min3, v_max3, l_23, exc_m
 
         llr_dm_2p, z_dm_2p = _gmm_full(s_dm_2p)
         llr_dc_2p, _ = _gmm_full(s_dc_2p)
@@ -1984,31 +2126,36 @@ def score_cycle_v8_logits(
         llr_snr_m = _gmm(s_snr_m)
         del s_snr_c, s_snr_m
 
-        if ni6.shape[1] > 0:
-            grad_br, l_away = _hnb.grad_br_away_nb(
-                raw_plane, xi, yi, p_on1, exc_c, ni6, ww30_6, ux6, uy6, gx, gy, bg_v, l_bg, _LOG1P_U16, is_u16
+        if k6 > 0:
+            grad_br, l_away = _hnb.grad_br_away_lean_nb(
+                raw_plane, xy32, xi, yi, p_on1, exc_c, ni16, nd16, k6, gx, gy, bg_v, l_bg, _LOG1P_U16, is_u16
             )
         else:
             grad_br = np.zeros(n_beads, dtype=np.float32)
             l_away = (l_c - l_bg).astype(np.float32)
-        if nbr_idx.shape[1] > 0:
-            sat_nbr, sat_nbr_exc, nbr_sum_c, sat_any_nbr = _hnb.fused_nbr_sums_sat_nb(
-                sat_self, sat_frac, exc_c, nbr_idx, ww_exp, ni6.shape[1]
+        del gx, gy, p_on1
+        if k12 > 0:
+            sat_nbr, sat_nbr_exc, nbr_sum_c, sat_any_nbr = _hnb.fused_nbr_sums_sat_lean_nb(
+                sat_self, sat_frac, exc_c, ni16, nd16, k12, k6
             )
             log_nbr_bg = np.log1p(np.maximum(nbr_sum_c / bg_v, 0.0)).astype(np.float32)
+            del nbr_sum_c
         else:
             sat_nbr = np.zeros(n_beads, dtype=np.float32)
             sat_nbr_exc = np.zeros(n_beads, dtype=np.float32)
             sat_any_nbr = np.zeros(n_beads, dtype=np.float32)
             log_nbr_bg = np.zeros(n_beads, dtype=np.float32)
+        del exc_c
         llr_away = _gmm(l_away)
 
-        # ---- Exact-K 2.0 (fast local per-tile K_c(r) + r^2 LUT + active-nbr compaction!) ----
         luts, luts_r2, tile_id, _, exc_all, k30, k55, k70 = _build_local_k_luts(
             raw_plane, bg_g, bg_v, xy32, xi, yi, ni16, tile_size=2000, tile_cache=tile_cache, pl_c_pre=v_c
         )
+        del v_c
         w_nbr = _build_w_nbr_nb(nd16, luts, tile_id)
+        del luts
         y_pos = np.ascontiguousarray(np.maximum(exc_all, 0.0), dtype=np.float32)
+        del exc_all
         a0 = y_pos.copy()
         a1 = np.empty_like(a0)
         for _ in range(12):
@@ -2018,6 +2165,9 @@ def score_cycle_v8_logits(
             raw_plane, bg_v, xy32, ni16, a0, y_pos, luts_r2, tile_id,
             np.float32(61500.0), np.float32(59500.0), np.float32(165000.0), _WX12, _WY12,
         )
+        del y_pos, a0
+        sat_rat_l = np.log1p(np.maximum(sat_ratio - 1.0, 0.0)).astype(np.float32)
+        del sat_ratio
         a_sol = y_sat.copy()
         for _ in range(14):
             _deconv_iter_nb(a_sol, a1, y_sat, ni16, w_nbr, 0.65)
@@ -2034,28 +2184,39 @@ def score_cycle_v8_logits(
             _precompute_gated_nb(a_soft, a_gated, g_thr, g_scl)
             _deconv_iter_gated_nb(a_soft, a_gated, a1, y_sat, ni16, w_nbr, 0.65)
             a_soft, a1 = a1, a_soft
-        del a_gated
-        ek_mat = _fused_disk29_physics_nb(
+        del a_gated, a1, y_sat
+
+        step_gmm = max(n_beads // 12000, 1)
+        n_gmm_sub = (n_beads + step_gmm - 1) // step_gmm
+        ek_mat_gmm = _fused_disk29_physics_nb(
             raw_plane, bg_v, xy32, ni16, w_nbr, a_sol, a_soft, is_sat_arr,
             luts_r2, tile_id, _DX29, _DY29, _IDX_3X3, _HX8, _HY8,
+            0, step_gmm, n_gmm_sub,
         )
-        del w_nbr, y_pos, a0, a1, y_sat, a_sol, a_soft, is_sat_arr, luts, luts_r2, tile_id
+        ek_s_gmm = _ek2_asinh_batch_nb(ek_mat_gmm, bg_v[::step_gmm])
+        del ek_mat_gmm
 
-        ek_s = _ek2_asinh_batch_nb(ek_mat, bg_v)
-        sat_rat_l = np.log1p(np.maximum(sat_ratio - 1.0, 0.0)).astype(np.float32)
-
-        # Fit compact parameter tables on strided slices (zero 44x full-array allocations!)
         ek_gmm_p = np.zeros((17, 5), dtype=np.float32)
         for gi, r_idx in enumerate(ek_gmm_rows):
-            gp = _fit_gmm_params(ek_s[r_idx], prior_on=prior_on)
+            gp = _fit_gmm_params(ek_s_gmm[r_idx], prior_on=prior_on, already_strided=True)
             if gp is not None:
                 ek_gmm_p[gi, 0] = gp[0]
                 ek_gmm_p[gi, 1] = gp[1]
                 ek_gmm_p[gi, 2] = gp[2]
                 ek_gmm_p[gi, 3] = gp[3]
                 ek_gmm_p[gi, 4] = gp[4]
+        del ek_s_gmm
 
         step_q = max(n_beads // 8000, 1)
+        n_q_sub = (n_beads + step_q - 1) // step_q
+        ek_mat_q = _fused_disk29_physics_nb(
+            raw_plane, bg_v, xy32, ni16, w_nbr, a_sol, a_soft, is_sat_arr,
+            luts_r2, tile_id, _DX29, _DY29, _IDX_3X3, _HX8, _HY8,
+            0, step_q, n_q_sub,
+        )
+        ek_s_q = _ek2_asinh_batch_nb(ek_mat_q, bg_v[::step_q])
+        del ek_mat_q
+
         qn_p = np.empty((27, 2), dtype=np.float32)
         v7_q_slices = (
             l_c[::step_q] - l_bg[::step_q],
@@ -2080,24 +2241,41 @@ def score_cycle_v8_logits(
             qn_p[qi, 0] = lo
             qn_p[qi, 1] = 1.0 / max(float(hi - lo), 1e-6)
         for qi, r_idx in enumerate(ek_qn_rows):
-            lo, hi = np.percentile(ek_s[r_idx, ::step_q], (15.0, 88.0))
+            lo, hi = np.percentile(ek_s_q[r_idx], (15.0, 88.0))
             qn_p[16 + qi, 0] = lo
             qn_p[16 + qi, 1] = 1.0 / max(float(hi - lo), 1e-6)
+        del ek_s_q
 
-        _fused_score_v8_inline_nb(
-            logits, r_sum, top1, top2, arg1, unc_all, bool(return_unc), dmw_nc, q12_nc, temp_ctx_nc8,
-            ch_idx, n_channels, w_base, w_rel, w_marg, key_idx, unc_idx, np.float32(b_val),
-            llr_c, llr_m, llr_01, llr_dm, llr_dc, llr_dmw, llr_12_35,
-            llr_dm_2p, llr_dc_2p, z_dm_2p,
-            surv_m, surv_c, bleed_frac_m, bleed_frac_c, llr_snr_c, llr_snr_m,
-            grad_nn, grad_br, d1, beta_xy, sharp,
-            slope_lin, slope_log, bowl_23, bowl_35, bowl_rel,
-            llr_away,
-            sat_self, sat_nbr, sat_nbr_exc, sat_any_nbr, log_nbr_bg, sat_frac,
-            l_bg, l_c, l_min3, l_min3_x, l_01, l_12, l_max3, l_35, deb_c, deb_m, s_dm_2p, s_dc_2p, l_away,
-            ek_s, ek_gmm_p, qn_p, ek_mat, sat_rat_l, k30, k55, k70,
-        )
-        del ek_mat, ek_s
+        score_chunk = 32_768
+        for b0 in range(0, n_beads, score_chunk):
+            b1 = min(n_beads, b0 + score_chunk)
+            ek_mat_c = _fused_disk29_physics_nb(
+                raw_plane, bg_v, xy32, ni16, w_nbr, a_sol, a_soft, is_sat_arr,
+                luts_r2, tile_id, _DX29, _DY29, _IDX_3X3, _HX8, _HY8,
+                b0, 1, b1 - b0,
+            )
+            ek_s_c = _ek2_asinh_batch_nb(ek_mat_c, bg_v[b0:b1])
+            unc_slice = unc_all[b0:b1] if return_unc else unc_all
+            _fused_score_v8_inline_nb(
+                logits[b0:b1], r_sum[b0:b1], top1[b0:b1], top2[b0:b1], arg1[b0:b1],
+                unc_slice, bool(return_unc), dmw_nc[b0:b1], q12_nc[b0:b1], temp_ctx_nc8[b0:b1],
+                ch_idx, n_channels, w_base, w_rel, w_marg, key_idx, unc_idx, np.float32(b_val),
+                llr_c[b0:b1], llr_m[b0:b1], llr_01[b0:b1], llr_dm[b0:b1], llr_dc[b0:b1], llr_dmw[b0:b1], llr_12_35[b0:b1],
+                llr_dm_2p[b0:b1], llr_dc_2p[b0:b1], z_dm_2p[b0:b1],
+                surv_m[b0:b1], surv_c[b0:b1], bleed_frac_m[b0:b1], bleed_frac_c[b0:b1], llr_snr_c[b0:b1], llr_snr_m[b0:b1],
+                grad_nn[b0:b1], grad_br[b0:b1], d1[b0:b1], beta_xy[b0:b1], sharp[b0:b1],
+                slope_lin[b0:b1], slope_log[b0:b1], bowl_23[b0:b1], bowl_35[b0:b1], bowl_rel[b0:b1],
+                llr_away[b0:b1],
+                sat_self[b0:b1], sat_nbr[b0:b1], sat_nbr_exc[b0:b1], sat_any_nbr[b0:b1], log_nbr_bg[b0:b1], sat_frac[b0:b1],
+                l_bg[b0:b1], l_c[b0:b1], l_min3[b0:b1], l_min3_x[b0:b1], l_01[b0:b1], l_12[b0:b1],
+                l_max3[b0:b1], l_35[b0:b1], deb_c[b0:b1], deb_m[b0:b1], s_dm_2p[b0:b1], s_dc_2p[b0:b1], l_away[b0:b1],
+                ek_s_c, ek_gmm_p, qn_p, ek_mat_c, sat_rat_l[b0:b1], k30[b0:b1], k55[b0:b1], k70[b0:b1],
+            )
+            del ek_mat_c, ek_s_c
+        del w_nbr, a_sol, a_soft, is_sat_arr, luts_r2, tile_id, raw_plane
+
+    if not store_in_cache:
+        del xy32, xi, yi, ni16, nd16, ux, uy, d1, cell_groups, tile_cache
 
     _finalize_rel_marg_temp_nb(
         logits, r_sum, top1, top2, arg1, w_marg, dmw_nc, q12_nc, temp_ctx_nc8, w_temp
@@ -2119,6 +2297,203 @@ def score_cycle_v8_logits(
     if return_unc:
         out.append(unc_out)
     return tuple(out) if len(out) > 1 else logits
+
+
+def score_cycle_v8_logits(
+    planes: Sequence[np.ndarray],
+    xy: np.ndarray,
+    grid_n: int | None = None,
+    return_dead_mask: bool = False,
+    return_unc: bool = False,
+    geom_cache: dict | None = None,
+    version: str = "lr_v8",
+):
+    n_channels = len(planes)
+    n_beads = len(xy)
+    if n_channels == 0 or n_beads == 0:
+        return _score_cycle_v8_logits_core(
+            planes, xy, grid_n=grid_n, return_dead_mask=return_dead_mask,
+            return_unc=return_unc, geom_cache=geom_cache, version=version,
+        )
+
+    h, w = planes[0].shape[:2]
+    model = load_v8_model(version)
+    n_key = model["n_key"]
+    n_unc = model["n_unc"]
+    want_top2 = model["abstain_type"] == "logistic_regression_oof_v9"
+
+    per_bead_work = (
+        n_key * (2 + 2 + 1)
+        + (n_channels * n_unc * 2 if return_unc else 0)
+        + n_channels * (8 * 2 + 12)
+        + 320
+    )
+    headroom = _available_headroom_bytes()
+    output_reserve = n_beads * (n_channels * 4 + (n_unc * 8 if return_unc else 0)) + 256 * 1024 * 1024
+    dynamic_cap = int(max(0, headroom - output_reserve) * 0.45)
+    min_floor = 256 * 1024 * 1024 if headroom >= 512 * 1024 * 1024 else max(65536, int(headroom * 0.25))
+    strip_budget = max(min_floor, dynamic_cap)
+
+    if n_beads <= 512 or h <= 2560 or (n_beads * per_bead_work <= strip_budget):
+        store_geom = geom_cache is not None and headroom > int(6.0 * 1024 * 1024 * 1024)
+        return _score_cycle_v8_logits_core(
+            planes,
+            xy,
+            grid_n=grid_n,
+            return_dead_mask=return_dead_mask,
+            return_unc=return_unc,
+            geom_cache=geom_cache,
+            store_in_cache=store_geom,
+            version=version,
+        )
+
+    n_strips = max(2, min(16, int(math.ceil((n_beads * per_bead_work) / float(strip_budget)))))
+    raw_strip_h = int(math.ceil(h / float(n_strips)))
+    strip_h = max(1024, ((raw_strip_h + 127) // 128) * 128)
+    n_strips = (h + strip_h - 1) // strip_h
+    halo = 128
+    eff_grid_nx = _v4s_grid_size(h, w, grid_n=grid_n)
+
+    raw_planes = list(planes)
+    st = max(min(h, w) // 128, 1)
+    zero_borders = [
+        bool(
+            float(pl[0, ::st].min()) <= 0.0
+            or float(pl[h - 1, ::st].min()) <= 0.0
+            or float(pl[::st, 0].min()) <= 0.0
+            or float(pl[::st, w - 1].min()) <= 0.0
+        )
+        for pl in raw_planes
+    ]
+
+    part_key = ("v8_dyn_strips", h, w, n_beads, strip_h, halo)
+    if geom_cache is not None and part_key in geom_cache:
+        strip_specs = geom_cache[part_key]
+    else:
+        y_vals = xy[:, 1]
+        strip_specs = []
+        for s_idx in range(n_strips):
+            core_y0 = s_idx * strip_h
+            core_y1 = min(h, (s_idx + 1) * strip_h)
+            if core_y0 >= h:
+                break
+            y_lo = max(0, ((core_y0 - halo) // 128) * 128)
+            y_hi = min(h, ((core_y1 + halo + 127) // 128) * 128)
+            if y_hi >= h:
+                in_strip = (y_vals >= y_lo) & (y_vals <= h)
+            else:
+                in_strip = (y_vals >= y_lo) & (y_vals < y_hi)
+            s_beads = np.flatnonzero(in_strip).astype(np.int32)
+            sy = y_vals[s_beads]
+            if core_y1 >= h:
+                is_core = (sy >= core_y0) & (sy <= h)
+            else:
+                is_core = (sy >= core_y0) & (sy < core_y1)
+            core_global = s_beads[is_core]
+            strip_specs.append((s_idx, y_lo, y_hi, s_beads, is_core, core_global))
+        if geom_cache is not None:
+            geom_cache[part_key] = strip_specs
+
+    cache_strip_geom = geom_cache is not None and headroom > int(8.0 * 1024 * 1024 * 1024)
+
+    logits_full = np.empty((n_beads, n_channels), dtype=np.float32)
+    dead_full = np.zeros(n_beads, dtype=bool)
+    u1_full = np.empty((n_beads, n_unc), dtype=np.float32) if return_unc else None
+    u2_full = (
+        np.empty((n_beads, n_unc), dtype=np.float32)
+        if (return_unc and want_top2)
+        else None
+    )
+
+    for s_idx, y_lo, y_hi, s_beads, is_core, core_global in strip_specs:
+        if core_global.size == 0:
+            continue
+        sh = y_hi - y_lo
+        eff_grid_ny = max(2, int(round(sh / max(h / float(eff_grid_nx), 1.0))))
+        xy_s = np.empty((s_beads.size, 2), dtype=xy.dtype)
+        xy_s[:, 0] = xy[s_beads, 0]
+        xy_s[:, 1] = xy[s_beads, 1] - float(y_lo)
+
+        pad_top = min(4, y_lo)
+        pad_bot = min(4, h - y_hi)
+
+        class _LazyStripChannelSeq:
+            def __init__(self) -> None:
+                self._cur_idx = -1
+                self._cur_buf: np.ndarray | None = None
+
+            def __len__(self) -> int:
+                return n_channels
+
+            def _ensure(self, idx: int) -> np.ndarray:
+                if self._cur_idx != idx or self._cur_buf is None:
+                    self._cur_buf = np.ascontiguousarray(
+                        raw_planes[idx][y_lo - pad_top : y_hi + pad_bot, :]
+                    )
+                    self._cur_idx = idx
+                return self._cur_buf
+
+            def __getitem__(self, idx: int) -> np.ndarray:
+                if idx == 0 and self._cur_buf is None:
+                    return raw_planes[0][y_lo:y_hi, :]
+                buf = self._ensure(idx)
+                return buf[pad_top : pad_top + sh, :]
+
+            def __iter__(self):
+                for c_i in range(n_channels):
+                    buf = self._ensure(c_i)
+                    yield buf[pad_top : pad_top + sh, :]
+                    self._cur_buf = None
+                    self._cur_idx = -1
+
+        class _LazyStripPadSeq:
+            def __init__(self, seq: _LazyStripChannelSeq) -> None:
+                self._seq = seq
+
+            def __getitem__(self, idx: int) -> tuple[np.ndarray, int]:
+                return self._seq._ensure(idx), pad_top
+
+        lazy_s_planes = _LazyStripChannelSeq()
+        lazy_s_pads = _LazyStripPadSeq(lazy_s_planes)
+
+        s_key = ("v8_strip_geom", h, w, n_beads, s_idx, y_lo, y_hi)
+        s_res = _score_cycle_v8_logits_core(
+            lazy_s_planes,
+            xy_s,
+            grid_n=eff_grid_nx,
+            grid_ny=eff_grid_ny,
+            return_dead_mask=True,
+            return_unc=return_unc,
+            geom_cache=geom_cache,
+            cache_key=s_key,
+            store_in_cache=cache_strip_geom,
+            version=version,
+            zero_borders=zero_borders,
+            pad_planes=lazy_s_pads,
+        )
+        del lazy_s_planes, lazy_s_pads
+        if return_unc:
+            s_logits, s_dead, s_unc = s_res
+            if want_top2:
+                u1_full[core_global] = s_unc[0][is_core]
+                u2_full[core_global] = s_unc[1][is_core]
+            else:
+                u1_full[core_global] = s_unc[is_core]
+        else:
+            s_logits, s_dead = s_res
+        logits_full[core_global] = s_logits[is_core]
+        dead_full[core_global] = s_dead[is_core]
+        del s_res, s_logits, s_dead, xy_s
+
+    del raw_planes
+    if not return_dead_mask and np.any(dead_full):
+        logits_full[dead_full] = -30.0
+    out = [logits_full]
+    if return_dead_mask:
+        out.append(dead_full)
+    if return_unc:
+        out.append((u1_full, u2_full) if want_top2 else u1_full)
+    return tuple(out) if len(out) > 1 else logits_full
 
 
 def score_cycle_v9_logits(
