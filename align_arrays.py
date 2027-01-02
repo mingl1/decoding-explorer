@@ -185,21 +185,26 @@ def _apply_tile_alignment(plane, spec):
     return np.array(dest).astype("uint16")
 
 
-def _load_disk_plane(file_item, layer_idx: int):
-    from viewmodel.file_io import load_image
+def _load_disk_plane(file_item, layer_idx: int, copy: bool = True):
+    import tifffile
+    from tifffile import TiffFile
 
-    mapped = load_image(file_item)
     try:
-        if getattr(mapped, "ndim", 0) == 2:
-            plane = mapped[:, :]
-        else:
-            plane = mapped[int(layer_idx)]
-        return np.array(plane, copy=True)
-    finally:
-        del mapped
+        mapped = tifffile.memmap(file_item.path, shape=file_item.shape, mode="r")
+        plane = mapped if getattr(mapped, "ndim", 0) == 2 else mapped[int(layer_idx)]
+        if copy:
+            return np.array(plane, copy=True)
+        plane.setflags(write=False)
+        return plane
+    except ValueError:
+        with TiffFile(file_item.path) as tif:
+            idx = 0 if len(tif.pages) == 1 else int(layer_idx)
+            return tif.pages[idx].asarray()
 
 
-def read_aligned_plane(file_item, layer_idx: int, max_size: int) -> np.ndarray:
+def read_aligned_plane(
+    file_item, layer_idx: int, max_size: int, copy: bool = True
+) -> np.ndarray:
     max_size = int(max_size)
     layer_idx = int(layer_idx)
     working = getattr(file_item, "working_image", None)
@@ -209,10 +214,15 @@ def read_aligned_plane(file_item, layer_idx: int, max_size: int) -> np.ndarray:
         and getattr(working, "ndim", 0) == 2
         and layer_idx == ref_channel
     ):
-        return np.array(working[:max_size, :max_size], copy=True)
+        slc = working[:max_size, :max_size]
+        if copy:
+            return np.array(slc, copy=True)
+        view = np.ascontiguousarray(slc)
+        view.setflags(write=False)
+        return view
 
-    plane = _load_disk_plane(file_item, layer_idx)
     transform = getattr(file_item, "alignment_transform", None)
+    plane = _load_disk_plane(file_item, layer_idx, copy=(copy or transform is not None))
     if isinstance(transform, np.ndarray):
         height, width = plane.shape[:2]
         warped = cv2.warpAffine(plane, transform, (width, height))
@@ -222,7 +232,11 @@ def read_aligned_plane(file_item, layer_idx: int, max_size: int) -> np.ndarray:
         source = plane[: int(map_shape[0]), : int(map_shape[1])]
         aligned = _apply_tile_alignment(source, transform)
         return np.array(aligned[:max_size, :max_size], copy=True)
-    return np.array(plane[:max_size, :max_size], copy=True)
+    slc = plane[:max_size, :max_size]
+    if copy:
+        return np.array(slc, copy=True)
+    slc.setflags(write=False)
+    return slc
 
 
 # !TODO: need to add preview after aligning arrays

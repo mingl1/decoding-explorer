@@ -365,6 +365,82 @@ def sample_bead_ops_nb(
 
 
 @njit(parallel=True, cache=True)
+def geom_lean_nb(xy, ni16, nd16):
+    n = len(xy)
+    ux = np.empty(n, dtype=np.float32)
+    uy = np.empty(n, dtype=np.float32)
+    d1 = np.empty(n, dtype=np.float32)
+    for i in prange(n):
+        d1[i] = np.float32(nd16[i, 0] * 0.1)
+        idx = ni16[i, 0]
+        dx = np.float32(xy[idx, 0] - xy[i, 0])
+        dy = np.float32(xy[idx, 1] - xy[i, 1])
+        nrm = np.sqrt(dx * dx + dy * dy)
+        if nrm < 1e-4:
+            nrm = np.float32(1e-4)
+        invn = np.float32(1.0) / nrm
+        ux[i] = dx * invn
+        uy[i] = dy * invn
+    return ux, uy, d1
+
+
+@njit(parallel=True, cache=True)
+def nbr_sum_gauss_nb(pos_d, ni, nd, k_use, inv_2sig2):
+    n = len(pos_d)
+    out = np.empty(n, dtype=np.float32)
+    c_inv = np.float32(inv_2sig2)
+    for i in prange(n):
+        s = np.float32(0.0)
+        for j in range(k_use):
+            dj = nd[i, j]
+            s += pos_d[ni[i, j]] * np.exp(c_inv * dj * dj)
+        out[i] = s
+    return out
+
+
+@njit(parallel=True, cache=True)
+def nbr_sum_exp_nb(pos_d, ni, nd, k_use):
+    n = len(pos_d)
+    out = np.empty(n, dtype=np.float32)
+    inv22 = np.float32(-1.0 / 2.2)
+    for i in prange(n):
+        s = np.float32(0.0)
+        for j in range(k_use):
+            s += pos_d[ni[i, j]] * np.exp(inv22 * nd[i, j])
+        out[i] = s
+    return out
+
+
+@njit(parallel=True, cache=True)
+def fused_nbr_sums_sat_lean_nb(sat_self, sat_frac, exc_c, ni, nd, k12, k6):
+    n = len(exc_c)
+    sat_nbr = np.empty(n, dtype=np.float32)
+    sat_nbr_exc = np.empty(n, dtype=np.float32)
+    nbr_sum_c = np.empty(n, dtype=np.float32)
+    sat_any = np.empty(n, dtype=np.float32)
+    inv22 = np.float32(-1.0 / 2.2)
+    for i in prange(n):
+        sn = np.float32(0.0)
+        se = np.float32(0.0)
+        nc = np.float32(0.0)
+        sa = np.float32(0.0)
+        for j in range(k12):
+            idx = ni[i, j]
+            wt = np.exp(inv22 * nd[i, j])
+            ss = sat_self[idx]
+            sn += ss * wt
+            se += sat_frac[idx] * wt
+            nc += exc_c[idx] * wt
+            if j < k6 and ss > sa:
+                sa = ss
+        sat_nbr[i] = sn
+        sat_nbr_exc[i] = se
+        nbr_sum_c[i] = nc
+        sat_any[i] = sa
+    return sat_nbr, sat_nbr_exc, nbr_sum_c, sat_any
+
+
+@njit(parallel=True, cache=True)
 def geom_nb(xy, ni6, nd6, nbr_d):
     n = len(xy)
     k6 = ni6.shape[1]
@@ -449,7 +525,7 @@ def fused_nbr_sums_sat_nb(sat_self, sat_frac, exc_c, nbr_idx, ww_exp, k6):
 
 @njit(parallel=True, cache=True)
 def fit_beta_grid_nb(raw_sig, nbr_sum, order, offsets, has_off, off_mask, beta_g, grid_n, shrink, max_beta):
-    nc = grid_n * grid_n
+    nc = len(offsets) - 1
     beta_grid = np.full(nc, beta_g, dtype=np.float32)
     for cid in prange(nc):
         s0 = offsets[cid]
@@ -590,6 +666,54 @@ def gmm_eval_full_nb(x, m0, m1, inv0, inv1, c_diff, inv_sd0):
             z = np.float32(20.0)
         zoff[i] = z
     return llr, zoff
+
+
+@njit(parallel=True, cache=True)
+def grad_br_away_lean_nb(plane, xy, xi, yi, p_on1, exc_c, ni, nd, k6, gx, gy, bg_v, l_bg, log_lut, is_u16):
+    n = len(xi)
+    h, w = plane.shape
+    grad_br = np.empty(n, dtype=np.float32)
+    l_away = np.empty(n, dtype=np.float32)
+    inv30 = np.float32(-0.5 / 9.0)
+    for i in prange(n):
+        best_j = 0
+        best_s = np.float32(-1.0)
+        for j in range(k6):
+            idx = ni[i, j]
+            dj = nd[i, j]
+            s = p_on1[idx] * exc_c[idx] * np.exp(inv30 * dj * dj)
+            if s > best_s:
+                best_s = s
+                best_j = j
+        if best_s > np.float32(0.1) * bg_v[i]:
+            bidx = ni[i, best_j]
+            dx = xy[bidx, 0] - xy[i, 0]
+            dy = xy[bidx, 1] - xy[i, 1]
+            nrm = np.sqrt(dx * dx + dy * dy)
+            if nrm < 1e-4:
+                nrm = np.float32(1e-4)
+            invn = np.float32(1.0) / nrm
+            uxb = dx * invn
+            uyb = dy * invn
+            grad_br[i] = gx[i] * uxb + gy[i] * uyb
+            ax = xi[i] - int(np.rint(uxb))
+            ay = yi[i] - int(np.rint(uyb))
+        else:
+            grad_br[i] = np.float32(0.0)
+            ax = xi[i]
+            ay = yi[i]
+        if ax < 0:
+            ax = 0
+        elif ax >= w:
+            ax = w - 1
+        if ay < 0:
+            ay = 0
+        elif ay >= h:
+            ay = h - 1
+        pv = plane[ay, ax]
+        lv = log_lut[int(pv)] if is_u16 else np.log1p(max(np.float32(pv), np.float32(0.0)))
+        l_away[i] = lv - l_bg[i]
+    return grad_br, l_away
 
 
 @njit(parallel=True, cache=True)

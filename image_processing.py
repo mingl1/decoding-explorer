@@ -213,6 +213,43 @@ class TileMap:
         return pairs
 
 
+def _quadtree_threshold_u8(img, min_size=32, max_std=10):
+    arr = (
+        img
+        if img.dtype in (np.uint8, np.uint16, np.float32)
+        else np.asarray(img, dtype=np.float32)
+    )
+    h, w = arr.shape
+    mask = np.zeros((h, w), dtype=np.uint8)
+    _mean_std = cv2.meanStdDev
+    _min_max = cv2.minMaxLoc
+    _conv = cv2.convertScaleAbs
+    _thr = cv2.threshold
+    _flags = cv2.THRESH_BINARY + cv2.THRESH_OTSU
+    stack = [(0, 0, w, h)]
+    while stack:
+        x0, y0, width, height = stack.pop()
+        tile = arr[y0 : y0 + height, x0 : x0 + width]
+        if width > min_size and height > min_size:
+            _, std = _mean_std(tile)
+            if float(std[0, 0]) > max_std:
+                w_half = width // 2
+                h_half = height // 2
+                stack.append((x0, y0, w_half, h_half))
+                stack.append((x0 + w_half, y0, width - w_half, h_half))
+                stack.append((x0, y0 + h_half, w_half, height - h_half))
+                stack.append((x0 + w_half, y0 + h_half, width - w_half, height - h_half))
+                continue
+        mn, mx = _min_max(tile)[:2]
+        if mn >= mx:
+            continue
+        scale = 255.0 / (mx - mn)
+        u8 = _conv(tile, alpha=scale, beta=-mn * scale)
+        _, m = _thr(u8, 0, 1, _flags)
+        mask[y0 : y0 + height, x0 : x0 + width] = m
+    return mask
+
+
 def beadfinding(
     brightfield: np.ndarray,
     num_tiles: int = 10,
@@ -223,67 +260,54 @@ def beadfinding(
     progress_units_callback=None,
     progress_callback=None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """
-    Finds beads in a brightfield image using a tiled, parallel approach.
-
-    This optimized version:
-    1.  Eliminates unnecessary disk I/O for performance.
-    2.  Vectorizes centroid calculation using SciPy for a massive speedup.
-    3.  Correctly applies morphological operations on a boolean mask.
-    4.  Simplifies the tile-stitching logic.
-    """
-    # --- 1. Avoid Unnecessary File I/O ---
-    # The brightfield image is already in memory, so saving and reloading it
-    # from a temporary file is unnecessary overhead.
-
     tileset = TileMap("tm", brightfield, px_overlap, num_tiles)
-    stitched_mask = np.zeros_like(brightfield, dtype=bool)
     img_h, img_w = brightfield.shape
+    centers_grid = tileset.tile_center_points
+    tile_radius = tileset.tile_size + px_overlap
+    stitched_u8 = np.zeros((img_h, img_w), dtype=np.uint8)
+    total_tiles = len(tileset)
+    done_tiles = 0
 
-    def process_tile(tile_and_bounds):
-        if is_running_callback and not is_running_callback():
-            return None
-
-        tile, bounds = tile_and_bounds
-        mask = quadtree_threshold(tile)
-
-        # Simplified logic to calculate the destination slice in the full image
-        center_x, center_y = bounds["center"]
-        tile_radius = tileset.tile_size + px_overlap
-
-        ymin_global = int(round(center_y - tile_radius))
-        ymax_global = int(round(center_y + tile_radius))
-        xmin_global = int(round(center_x - tile_radius))
-        xmax_global = int(round(center_x + tile_radius))
-
-        # Define the destination slice in the main stitched_mask
-        dest_slice = (
-            slice(max(0, ymin_global), min(img_h, ymax_global)),
-            slice(max(0, xmin_global), min(img_w, xmax_global)),
-        )
-
-        # Define the source slice from the generated mask to account for edges
-        src_slice = (
-            slice(max(0, -ymin_global), mask.shape[0] - max(0, ymax_global - img_h)),
-            slice(max(0, -xmin_global), mask.shape[1] - max(0, xmax_global - img_w)),
-        )
-
-        return mask[src_slice], dest_slice
-
-    with ThreadPoolExecutor(max_workers=workers) as executor:
-        futures = [executor.submit(process_tile, tb) for tb in tileset]
-        total_tiles = len(futures)
-        done_tiles = 0
-        progress_bar = tqdm(
-            as_completed(futures), total=total_tiles, desc="Processing tiles"
-        )
-
-        for future in progress_bar:
+    for row in centers_grid:
+        for center_x, center_y in row:
             if is_running_callback and not is_running_callback():
-                executor.shutdown(wait=False, cancel_futures=True)
-                return None, None  # Indicate cancellation
+                return None, None
 
-            result = future.result()
+            ymin_global = int(round(center_y - tile_radius))
+            ymax_global = int(round(center_y + tile_radius))
+            xmin_global = int(round(center_x - tile_radius))
+            xmax_global = int(round(center_x + tile_radius))
+
+            crop_ymin = max(0, ymin_global)
+            crop_ymax = min(img_h, ymax_global)
+            crop_xmin = max(0, xmin_global)
+            crop_xmax = min(img_w, xmax_global)
+
+            pad_top = max(0, -ymin_global)
+            pad_bottom = max(0, ymax_global - img_h)
+            pad_left = max(0, -xmin_global)
+            pad_right = max(0, xmax_global - img_w)
+
+            sub = brightfield[crop_ymin:crop_ymax, crop_xmin:crop_xmax]
+            if pad_top or pad_bottom or pad_left or pad_right:
+                tile = cv2.copyMakeBorder(
+                    sub,
+                    pad_top,
+                    pad_bottom,
+                    pad_left,
+                    pad_right,
+                    borderType=cv2.BORDER_CONSTANT,
+                    value=0,
+                )
+                mask = _quadtree_threshold_u8(tile)
+                mask_chunk = mask[
+                    pad_top : mask.shape[0] - pad_bottom,
+                    pad_left : mask.shape[1] - pad_right,
+                ]
+            else:
+                mask_chunk = _quadtree_threshold_u8(sub)
+
+            stitched_u8[crop_ymin:crop_ymax, crop_xmin:crop_xmax] |= mask_chunk
             done_tiles += 1
             if progress_units_callback:
                 progress_units_callback("init_det_tiles", done_tiles, total_tiles)
@@ -291,29 +315,42 @@ def beadfinding(
                 progress_callback(
                     f"Initial bead detection (tile {done_tiles}/{total_tiles})"
                 )
-            if result:
-                mask_chunk, dest_slice = result
-                stitched_mask[dest_slice] |= mask_chunk
 
     if progress_callback:
         progress_callback("Initial bead detection - finalizing")
 
-    # # --- 2. Correct Morphological Operations ---
-    # # Morphological operations should run on boolean masks, not intensity images.
-    closed_mask = closing(stitched_mask, square(1))
-    cleared_mask = clear_border(closed_mask)
-    label_image, num_labels = label(cleared_mask, return_num=True)
-    if num_labels == 0:
+    num_cc, label_image = cv2.connectedComponents(
+        stitched_u8, connectivity=8, ltype=cv2.CV_32S
+    )
+    del stitched_u8
+    num_labels = int(num_cc) - 1
+    if num_labels <= 0:
         return np.empty((0, 2), dtype=np.uint16)
-    component_areas = np.bincount(label_image.ravel(), minlength=int(num_labels) + 1)[
-        1:
-    ]
+
+    border_ids = np.unique(
+        np.concatenate(
+            [
+                label_image[0, :],
+                label_image[-1, :],
+                label_image[:, 0],
+                label_image[:, -1],
+            ]
+        )
+    )
+    border_ids = border_ids[border_ids > 0]
+    component_areas = np.bincount(label_image.ravel(), minlength=num_labels + 1)[1:]
+    if border_ids.size > 0:
+        component_areas[border_ids - 1] = 0
+    if not np.any(component_areas > 0):
+        return np.empty((0, 2), dtype=np.uint16)
+
     split_result = _split_large_components(
         label_image=label_image,
         areas=component_areas,
         area_multiplier=area_multiplier,
         is_running_callback=is_running_callback,
         return_stats=True,
+        copy=False,
     )
     if split_result is None:
         return None, None
@@ -329,51 +366,40 @@ def beadfinding(
         f"delta={split_stats['added_labels']}"
     )
     label_image = split_labels
-    num_labels = int(label_image.max())
-    # model = StarDist2D.from_pretrained("2D_versatile_fluo")
+    num_labels = int(split_stats["labels_after"])
 
-    # label_image = stardist_segmentation(
-    #     brightfield,
-    #     model,
-    #     1,
-    #     99,
-    #     1500,
-    #     scale=2,
-    # )
-    # num_labels = label_image.max()
-    # if num_labels == 0:
-    #     print("No beads found after filtering.")
-    #     return np.array([]), np.zeros_like(brightfield, dtype=int)
-
-    # print(f"Found {num_labels} potential beads after labeling.")
-
-    # --- 3. Vectorized Centroid Calculation ---
-    # Create an intensity image where non-bead areas are zero
-    # intensity_image = np.where(cleared_mask, brightfield, 0)
-
-    # Calculate all weighted centroids in a single, highly optimized operation.
-    # This is orders of magnitude faster than looping through regionprops.
-    indices = np.arange(1, int(num_labels) + 1)
-    centers_yx = ndimage.center_of_mass(brightfield, label_image, indices)
-
-    # Convert list of (y, x) tuples to a NumPy array of [x, y] coordinates
-    centers = np.array([(x, y) for y, x in centers_yx if not np.isnan(y)])
-    centers = np.rint(centers).astype(np.uint16)
-
+    n_out = num_labels + 1
+    sum_w = np.zeros(n_out, dtype=np.float64)
+    sum_y = np.zeros(n_out, dtype=np.float64)
+    sum_x = np.zeros(n_out, dtype=np.float64)
+    x_coord = np.arange(img_w, dtype=np.float64)
+    strip = 1000
+    for y0 in range(0, img_h, strip):
+        y1 = min(img_h, y0 + strip)
+        ls = label_image[y0:y1].ravel()
+        bf_s = brightfield[y0:y1].astype(np.float64, copy=False)
+        sum_w += np.bincount(ls, weights=bf_s.ravel(), minlength=n_out)
+        sum_x += np.bincount(
+            ls, weights=(bf_s * x_coord[None, :]).ravel(), minlength=n_out
+        )
+        sum_y += np.bincount(
+            ls,
+            weights=(bf_s * np.arange(y0, y1, dtype=np.float64)[:, None]).ravel(),
+            minlength=n_out,
+        )
+    del label_image
+    valid = sum_w[1:] > 0
+    if border_ids.size > 0:
+        valid[border_ids - 1] = False
+    idx_v = np.flatnonzero(valid) + 1
+    if idx_v.size == 0:
+        return np.empty((0, 2), dtype=np.uint16)
+    inv_w = 1.0 / sum_w[idx_v]
+    centers = np.empty((idx_v.size, 2), dtype=np.uint16)
+    centers[:, 0] = np.rint(sum_x[idx_v] * inv_w).astype(np.uint16)
+    centers[:, 1] = np.rint(sum_y[idx_v] * inv_w).astype(np.uint16)
     print(f"Final bead count: {len(centers)}")
-
-    # Note: The 'coords' output was removed. Collecting pixel coordinates for each
-    # bead requires a loop and is the primary performance bottleneck. This version
-    # prioritizes speed by returning only the centroids and the label image.
     return centers
-
-    # old method missed around 5% of beads, even after second pass
-    # new method gets more beads and is like 2 passes in one
-    # since second pass doesn't rarely adds new beads
-    # (2688242-2548509)/2688242 = 0.0519793233
-
-    # in addition, new method centroids are more centered than before
-    # think before they were skewed top left due to always rounding down
 
 
 def _sampled_median(values: np.ndarray, sample_size: int = 200000) -> float:
@@ -398,6 +424,7 @@ def _split_large_components(
     peak_rel_height: float = 0.35,
     is_running_callback=None,
     return_stats: bool = False,
+    copy: bool = True,
 ) -> np.ndarray | tuple[np.ndarray, dict] | None:
     median_area = _sampled_median(areas)
     labels_before = int(label_image.max())
@@ -418,56 +445,206 @@ def _split_large_components(
     stats["large_components"] = int(large_labels.size)
     if large_labels.size == 0:
         return (label_image, stats) if return_stats else label_image
-    split_labels = label_image.copy()
-    object_slices = ndimage.find_objects(label_image)
-    current_max = int(split_labels.max())
-    split_components = 0
-    for label_id in large_labels:
-        if is_running_callback and not is_running_callback():
+
+    lut = np.zeros(len(areas) + 1, dtype=np.uint8)
+    lut[large_labels] = 1
+    fg_large = lut[label_image]
+    dist = cv2.distanceTransform(fg_large, cv2.DIST_L2, 5)
+    k_sz = max(3, int(min_distance) * 2 + 1)
+    dil = cv2.dilate(dist, np.ones((k_sz, k_sz), dtype=np.uint8))
+    cand_y, cand_x = np.nonzero((fg_large > 0) & (dist >= 1.0) & (dist >= dil))
+    del dil
+    if cand_y.size == 0:
+        del dist, fg_large
+        return (label_image, stats) if return_stats else label_image
+
+    cand_lbl = label_image[cand_y, cand_x]
+    cand_d = dist[cand_y, cand_x]
+    del dist
+    max_d = np.zeros(len(areas) + 1, dtype=np.float32)
+    np.maximum.at(max_d, cand_lbl, cand_d)
+    keep_rel = cand_d >= np.maximum(1.0, max_d[cand_lbl] * float(peak_rel_height))
+    cand_y = cand_y[keep_rel]
+    cand_x = cand_x[keep_rel]
+    cand_lbl = cand_lbl[keep_rel]
+    cand_d = cand_d[keep_rel]
+    if cand_y.size == 0:
+        del fg_large
+        return (label_image, stats) if return_stats else label_image
+
+    order = np.lexsort((-cand_d, cand_lbl))
+    cand_y = cand_y[order]
+    cand_x = cand_x[order]
+    cand_lbl = cand_lbl[order]
+    uniq, starts, counts = np.unique(cand_lbl, return_index=True, return_counts=True)
+    multi = counts > 1
+    if not np.any(multi):
+        del fg_large
+        return (label_image, stats) if return_stats else label_image
+
+    min_d2 = float(min_distance) * float(min_distance)
+    cy_l = cand_y.tolist()
+    cx_l = cand_x.tolist()
+    u_m = uniq[multi].tolist()
+    s_m = starts[multi].tolist()
+    c_m = counts[multi].tolist()
+    split_lids: list[int] = []
+    split_peaks: list[tuple[list[int], list[int]]] = []
+    for idx_m, (label_id, s0, cnt) in enumerate(zip(u_m, s_m, c_m)):
+        if is_running_callback and (idx_m & 1023) == 0 and not is_running_callback():
+            del fg_large
             return None
-        slc = object_slices[int(label_id) - 1]
-        if slc is None:
+        ky0, kx0 = cy_l[s0], cx_l[s0]
+        if cnt == 2:
+            ky1, kx1 = cy_l[s0 + 1], cx_l[s0 + 1]
+            if (ky1 - ky0) * (ky1 - ky0) + (kx1 - kx0) * (kx1 - kx0) > min_d2:
+                split_lids.append(label_id)
+                split_peaks.append(([ky0, ky1], [kx0, kx1]))
+        else:
+            kept_y = [ky0]
+            kept_x = [kx0]
+            for k in range(s0 + 1, s0 + cnt):
+                yk, xk = cy_l[k], cx_l[k]
+                ok = True
+                for py, px in zip(kept_y, kept_x):
+                    dy = yk - py
+                    dx = xk - px
+                    if dy * dy + dx * dx <= min_d2:
+                        ok = False
+                        break
+                if ok:
+                    kept_y.append(yk)
+                    kept_x.append(xk)
+            if len(kept_y) > 1:
+                split_lids.append(label_id)
+                split_peaks.append((kept_y, kept_x))
+
+    if not split_lids:
+        del fg_large
+        return (label_image, stats) if return_stats else label_image
+
+    split_labels = label_image.copy() if copy else label_image
+    current_max = int(split_labels.max())
+
+    lut.fill(0)
+    lut[np.asarray(split_lids, dtype=np.int32)] = 1
+    fy, fx = np.nonzero(fg_large)
+    del fg_large
+    fl = label_image[fy, fx]
+    m_sp = lut[fl] > 0
+    fy = fy[m_sp].astype(np.int32, copy=False)
+    fx = fx[m_sp].astype(np.int32, copy=False)
+    fl = fl[m_sp]
+    ord_p = np.argsort(fl, kind="mergesort")
+    fy = fy[ord_p]
+    fx = fx[ord_p]
+    fl = fl[ord_p]
+    _, p_starts, p_counts = np.unique(fl, return_index=True, return_counts=True)
+
+    split_components = len(split_peaks)
+    two_ky0: list[int] = []
+    two_kx0: list[int] = []
+    two_ky1: list[int] = []
+    two_kx1: list[int] = []
+    two_starts: list[int] = []
+    two_counts: list[int] = []
+    multi_items = []
+    ps_l = p_starts.tolist()
+    pc_l = p_counts.tolist()
+    for (kept_y, kept_x), p0, pcnt in zip(split_peaks, ps_l, pc_l):
+        if pcnt == 0:
+            split_components -= 1
             continue
-        local = split_labels[slc]
-        component_mask = local == label_id
-        if not np.any(component_mask):
-            continue
-        distance = ndi.distance_transform_edt(component_mask)
-        distance_max = float(distance.max())
-        if distance_max < 1.0:
-            continue
-        threshold_abs = max(1.0, distance_max * float(peak_rel_height))
-        peaks = peak_local_max(
-            distance,
-            labels=component_mask,
-            min_distance=int(min_distance),
-            threshold_abs=threshold_abs,
-            exclude_border=False,
-        )
-        if peaks.shape[0] <= 1:
-            continue
-        markers = np.zeros(component_mask.shape, dtype=np.int32)
-        markers[peaks[:, 0], peaks[:, 1]] = np.arange(
-            1, peaks.shape[0] + 1, dtype=np.int32
-        )
-        local_split = watershed(-distance, markers=markers, mask=component_mask)
-        split_ids, split_counts = np.unique(
-            local_split[local_split > 0], return_counts=True
-        )
-        if split_ids.size <= 1:
-            continue
-        split_components += 1
-        order = np.argsort(split_counts)[::-1]
-        split_ids = split_ids[order]
-        local[component_mask] = 0
-        for i, split_id in enumerate(split_ids):
-            split_mask = local_split == split_id
-            if i == 0:
-                local[split_mask] = int(label_id)
-            else:
+        if len(kept_y) == 2:
+            two_ky0.append(kept_y[0])
+            two_kx0.append(kept_x[0])
+            two_ky1.append(kept_y[1])
+            two_kx1.append(kept_x[1])
+            two_starts.append(p0)
+            two_counts.append(pcnt)
+        else:
+            multi_items.append((kept_y, kept_x, p0, pcnt))
+
+    new_y_list: list[np.ndarray] = []
+    new_x_list: list[np.ndarray] = []
+    new_id_list: list[np.ndarray] = []
+
+    if two_counts:
+        tc_arr = np.asarray(two_counts, dtype=np.int32)
+        if not multi_items:
+            gy2, gx2 = fy, fx
+        else:
+            idx2 = np.concatenate(
+                [
+                    np.arange(s, s + c, dtype=np.int32)
+                    for s, c in zip(two_starts, two_counts)
+                ]
+            )
+            gy2, gx2 = fy[idx2], fx[idx2]
+        ky0_r = np.repeat(np.asarray(two_ky0, dtype=np.int32), tc_arr)
+        kx0_r = np.repeat(np.asarray(two_kx0, dtype=np.int32), tc_arr)
+        ky1_r = np.repeat(np.asarray(two_ky1, dtype=np.int32), tc_arr)
+        kx1_r = np.repeat(np.asarray(two_kx1, dtype=np.int32), tc_arr)
+        d0 = (gy2 - ky0_r) ** 2 + (gx2 - kx0_r) ** 2
+        d1 = (gy2 - ky1_r) ** 2 + (gx2 - kx1_r) ** 2
+        pm1 = d1 < d0
+        grp_offsets = np.empty(tc_arr.size, dtype=np.int64)
+        grp_offsets[0] = 0
+        if tc_arr.size > 1:
+            np.cumsum(tc_arr[:-1], out=grp_offsets[1:])
+        c1_arr = np.add.reduceat(pm1.astype(np.int32), grp_offsets)
+        c0_arr = tc_arr - c1_arr
+        has_both = (c0_arr > 0) & (c1_arr > 0)
+        n_new = int(has_both.sum())
+        if n_new > 0:
+            new_ids = np.zeros(tc_arr.size, dtype=np.int32)
+            new_ids[has_both] = np.arange(
+                current_max + 1, current_max + 1 + n_new, dtype=np.int32
+            )
+            current_max += n_new
+            pick_pm1 = c1_arr <= c0_arr
+            sel = np.where(np.repeat(pick_pm1, tc_arr), pm1, ~pm1)
+            sel &= np.repeat(has_both, tc_arr)
+            id_rep = np.repeat(new_ids, tc_arr)
+            new_y_list.append(gy2[sel])
+            new_x_list.append(gx2[sel])
+            new_id_list.append(id_rep[sel])
+
+    for kept_y, kept_x, p0, pcnt in multi_items:
+        gy = fy[p0 : p0 + pcnt]
+        gx = fx[p0 : p0 + pcnt]
+        ky_arr = np.asarray(kept_y, dtype=np.int32)
+        kx_arr = np.asarray(kept_x, dtype=np.int32)
+        n_k = len(kept_y)
+        if n_k * pcnt > 200_000:
+            from scipy.spatial import cKDTree
+
+            _, assign = cKDTree(np.column_stack((ky_arr, kx_arr))).query(
+                np.column_stack((gy, gx)), workers=1
+            )
+        else:
+            d2 = (gy[:, None] - ky_arr[None, :]) ** 2 + (
+                gx[:, None] - kx_arr[None, :]
+            ) ** 2
+            assign = np.argmin(d2, axis=1)
+        pcnts = np.bincount(assign, minlength=n_k)
+        big = int(np.argmax(pcnts))
+        for pi in range(n_k):
+            if pi == big:
+                continue
+            pm = assign == pi
+            cp = int(pm.sum())
+            if cp > 0:
                 current_max += 1
-                local[split_mask] = current_max
-        split_labels[slc] = local
+                new_y_list.append(gy[pm])
+                new_x_list.append(gx[pm])
+                new_id_list.append(np.full(cp, current_max, dtype=np.int32))
+
+    if new_y_list:
+        split_labels[np.concatenate(new_y_list), np.concatenate(new_x_list)] = (
+            np.concatenate(new_id_list)
+        )
+
     stats["split_components"] = int(split_components)
     stats["labels_after"] = int(current_max)
     stats["added_labels"] = int(current_max - labels_before)
@@ -1333,8 +1510,16 @@ def get_labels_from_cycles(
     return cycle_labels
 
 
-from csbdeep.utils import normalize
-from stardist.models import StarDist2D
+def normalize(*args, **kwargs):
+    from csbdeep.utils import normalize as _csbdeep_normalize
+
+    return _csbdeep_normalize(*args, **kwargs)
+
+
+def _get_stardist_2d():
+    from stardist.models import StarDist2D
+
+    return StarDist2D
 
 
 def _resolve_stardist_n_tiles(model, img, n_tiles):
@@ -2077,14 +2262,15 @@ def _resolve_model_dir(model_name: str) -> str:
 
 
 def load_custom_model(model_dir: str):
+    stardist_cls = _get_stardist_2d()
     if os.path.exists(os.path.join(model_dir, "config.json")):
-        return StarDist2D.from_openvino(model_dir=resource_path(model_dir))
+        return stardist_cls.from_openvino(model_dir=resource_path(model_dir))
     for item in os.listdir(model_dir):
         subpath = os.path.join(model_dir, item)
         if os.path.isdir(subpath) and os.path.exists(
             os.path.join(subpath, "config.json")
         ):
-            return StarDist2D.from_openvino(model_dir=resource_path(subpath))
+            return stardist_cls.from_openvino(model_dir=resource_path(subpath))
     raise ValueError(f"No StarDist model found in {model_dir}")
 
 
@@ -2119,7 +2305,7 @@ def fluorescence_layer_count(file_item, image=None) -> int:
     )
 
 
-def _copy_fluorescence_plane(image, file_item, layer_idx, max_size):
+def _copy_fluorescence_plane(image, file_item, layer_idx, max_size, copy: bool = True):
     max_size = int(max_size)
     layer_idx = int(layer_idx)
     if image is not None:
@@ -2127,18 +2313,35 @@ def _copy_fluorescence_plane(image, file_item, layer_idx, max_size):
             plane = image[:max_size, :max_size]
         else:
             plane = image[layer_idx, :max_size, :max_size]
-        return np.array(plane, copy=True)
+        if copy:
+            return np.array(plane, copy=True)
+        view = np.ascontiguousarray(plane)
+        view.setflags(write=False)
+        return view
     working = getattr(file_item, "working_image", None)
     if working is not None and getattr(working, "ndim", 0) == 3:
-        return np.array(working[layer_idx, :max_size, :max_size], copy=True)
+        plane = working[layer_idx, :max_size, :max_size]
+        if copy:
+            return np.array(plane, copy=True)
+        view = np.ascontiguousarray(plane)
+        view.setflags(write=False)
+        return view
     from align_arrays import read_aligned_plane
 
-    return read_aligned_plane(file_item, layer_idx, max_size)
+    return read_aligned_plane(file_item, layer_idx, max_size, copy=copy)
 
 
-def _plane_reader(image, file_item, max_size):
-    def reader(channel_index, image=image, file_item=file_item, max_size=max_size):
-        return _copy_fluorescence_plane(image, file_item, channel_index, max_size)
+def _plane_reader(image, file_item, max_size, copy: bool = True):
+    def reader(
+        channel_index,
+        image=image,
+        file_item=file_item,
+        max_size=max_size,
+        copy=copy,
+    ):
+        return _copy_fluorescence_plane(
+            image, file_item, channel_index, max_size, copy=copy
+        )
 
     return reader
 
@@ -3246,10 +3449,30 @@ def _process_beads_notebook_stardist(
     if beads.size == 0:
         beads = np.empty((0, 2), dtype=np.float32)
     else:
-        beads = beads.reshape(-1, 2)
-    beads = np.unique(beads, axis=0)
-    bead_df = pd.DataFrame(beads[:, :2], columns=["x", "y"], dtype=np.float32)
-    bead_df = bead_df.query("10 <= x < @max_size-10 and 10 <= y < @max_size-10")
+        beads = beads.reshape(-1, 2)[:, :2]
+        if (
+            np.issubdtype(beads.dtype, np.unsignedinteger)
+            and beads.dtype.itemsize <= 2
+        ):
+            packed = (
+                beads[:, 0].astype(np.uint32) << np.uint32(16)
+            ) | beads[:, 1].astype(np.uint32)
+            uniq_p = np.unique(packed)
+            bx = (uniq_p >> np.uint32(16)).astype(np.float32)
+            by = (uniq_p & np.uint32(0xFFFF)).astype(np.float32)
+        else:
+            beads = np.unique(beads, axis=0)
+            bx = beads[:, 0].astype(np.float32, copy=False)
+            by = beads[:, 1].astype(np.float32, copy=False)
+        in_bounds = (
+            (bx >= 10.0)
+            & (bx < float(max_size - 10))
+            & (by >= 10.0)
+            & (by < float(max_size - 10))
+        )
+        beads = np.column_stack((bx[in_bounds], by[in_bounds]))
+    bead_df = pd.DataFrame(beads, columns=["x", "y"], dtype=np.float32)
+    del beads
     if not is_running():
         return None
 
@@ -3257,6 +3480,7 @@ def _process_beads_notebook_stardist(
     sources = [_split_cycle_input(item) for item in tifs]
     tif_metadata = []
     plane_readers = []
+    readonly_planes = assignment_mode == "heuristic" and bool(skip_voronoi_ensemble)
     for image, file_item in sources:
         md = file_item.metadata
         assert isinstance(md, MetaData)
@@ -3265,7 +3489,9 @@ def _process_beads_notebook_stardist(
             j for j in range(n_channels) if j > int(md.reference_channel)
         ]
         tif_metadata.append(md)
-        plane_readers.append(_plane_reader(image, file_item, max_size))
+        plane_readers.append(
+            _plane_reader(image, file_item, max_size, copy=not readonly_planes)
+        )
     num_cycles = len(tif_metadata)
     num_layers = _validate_fluorescence_layers(tif_metadata)
     post_filter_data = None
@@ -3333,7 +3559,6 @@ def _process_beads_notebook_stardist(
         )
 
     if skip_voronoi_ensemble:
-        labeled_image = np.zeros(bf.shape, dtype=np.uint16)
         return {
             "beads": pre_ensemble_beads,
             "post_resolution_beads": pre_ensemble_beads,
@@ -3345,7 +3570,7 @@ def _process_beads_notebook_stardist(
             "voronoi_calls": None,
             "post_filter_data": post_filter_data,
             "cycles": {},
-            "labeled_image": labeled_image,
+            "labeled_image": None,
         }
 
     update_progress(72, "Running Voronoi ensemble analysis")
@@ -3505,7 +3730,8 @@ def prepare_data_for_resolution(
     update_progress(10, "Getting activation regions from cycles")
     # Conditionally load StarDist model
     if use_stardist:
-        model = StarDist2D(
+        stardist_cls = _get_stardist_2d()
+        model = stardist_cls(
             None, name=model_name, basedir=resource_path("assets/" + model_name)
         )
     else:

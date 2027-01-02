@@ -24,6 +24,36 @@ ProgressUnitsCallback = Callable[[str, int, int], None]
 RunningCallback = Callable[[], bool]
 
 
+class _LazyPlaneSequence:
+    def __init__(self, reader: Callable[[int], np.ndarray], flors_layers: list[int]):
+        self._reader = reader
+        self._layers = [int(ch) for ch in flors_layers]
+        self._first_shape: Optional[tuple[int, ...]] = None
+        self._cached_zero: Optional[np.ndarray] = None
+
+    def __len__(self) -> int:
+        return len(self._layers)
+
+    def __getitem__(self, idx: int) -> np.ndarray:
+        if idx == 0 and self._cached_zero is not None:
+            return self._cached_zero
+        plane = self._reader(self._layers[idx])
+        if idx == 0:
+            self._first_shape = plane.shape
+            self._cached_zero = plane
+        return plane
+
+    def __iter__(self):
+        for idx, ch in enumerate(self._layers):
+            if idx == 0 and self._cached_zero is not None:
+                plane = self._cached_zero
+                self._cached_zero = None
+            else:
+                plane = self._reader(ch)
+            yield plane
+            del plane
+
+
 def _sigmoid_f32(x: np.ndarray) -> np.ndarray:
     clipped = np.clip(np.asarray(x, dtype=np.float64), -30.0, 30.0)
     return (1.0 / (1.0 + np.exp(-clipped))).astype(np.float32)
@@ -73,7 +103,7 @@ def assign_cycle_colors_lr_v9(
             raise ValueError(
                 f"Cycle {cycle_index} has no fluorescence layers for lr_v9 assignment."
             )
-        planes = [reader(int(channel_index)) for channel_index in flors_layers]
+        planes = _LazyPlaneSequence(reader, flors_layers)
         if is_running_callback is not None and not is_running_callback():
             return None
 

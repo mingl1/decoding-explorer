@@ -438,3 +438,81 @@ def test_bead_generation_task_dispatches_heuristic_lr_v9(tmp_tiff_path):
     assert captured["kwargs"]["area_multiplier"] == 2.0
     assert isinstance(result["post_filter"], HeuristicAbstainPostFilter)
     assert result["decoder_id"] == "heuristic_lr_v9"
+
+
+def test_on_beads_generated_ignores_none_results():
+    from viewmodel.file_manager_vm import FileManagerVM
+
+    vm = FileManagerVM()
+    assert vm._on_beads_generated(None, "nonexistent.tif", {}) is None
+
+
+def test_shading_correction_lut_exact_uint16_parity():
+    import cv2
+    import utils
+
+    rng = np.random.default_rng(123)
+    img = rng.integers(0, 65536, size=(140, 140), dtype=np.uint16)
+
+    bgr_u8 = (cv2.cvtColor(img, cv2.COLOR_GRAY2BGR) / 255.0).astype(np.uint8)
+    lab = cv2.cvtColor(bgr_u8, cv2.COLOR_BGR2LAB)
+    l_ch, a_ch, b_ch = cv2.split(lab)
+    mn, mx = np.percentile(l_ch, (0, 100))
+    l_sc = np.array(255.0 * (l_ch - mn) / (mx - mn), dtype=np.uint8)
+    ts = int(img.shape[0] / 7)
+    l_cl = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(ts, ts)).apply(l_sc)
+    bgr_out = cv2.cvtColor(cv2.merge((l_cl, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
+    ref = utils.to_uint16(cv2.cvtColor(bgr_out, cv2.COLOR_BGR2GRAY).astype(np.uint16) * 256)
+
+    got = utils.shading_correction(img)
+    np.testing.assert_array_equal(got, ref)
+
+
+def test_score_cycle_v9_adaptive_strips_and_lazy_planes(monkeypatch):
+    import heuristic_v8 as hv8
+    from decoders.heuristic_classifier import _LazyPlaneSequence
+
+    rng = np.random.default_rng(42)
+    h, w, n_beads = 2800, 320, 900
+    xy = np.column_stack(
+        (
+            rng.uniform(20.0, w - 20.0, size=n_beads),
+            rng.uniform(20.0, h - 20.0, size=n_beads),
+        )
+    )
+    raw = {}
+    for ch in (1, 2, 3):
+        pl = rng.integers(350, 500, size=(h, w), dtype=np.uint16)
+        sel = np.arange(ch - 1, n_beads, 3)
+        xi = np.rint(xy[sel, 0]).astype(int)
+        yi = np.rint(xy[sel, 1]).astype(int)
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                pl[yi + dy, xi + dx] = 9500
+        raw[ch] = pl
+
+    read_calls = []
+
+    def reader(ch_idx: int) -> np.ndarray:
+        read_calls.append(ch_idx)
+        return raw[ch_idx]
+
+    lazy_single = _LazyPlaneSequence(reader, [1, 2, 3])
+    l_full, d_full, u_full = hv8.score_cycle_v9_logits(
+        lazy_single, xy, return_dead_mask=True, return_unc=True
+    )
+
+    monkeypatch.setattr(hv8, "_available_headroom_bytes", lambda: 512 * 1024)
+    lazy_stripped = _LazyPlaneSequence(reader, [1, 2, 3])
+    gc_strip: dict = {}
+    l_strip, d_strip, u_strip = hv8.score_cycle_v9_logits(
+        lazy_stripped, xy, return_dead_mask=True, return_unc=True, geom_cache=gc_strip
+    )
+    assert any(isinstance(k, tuple) and k[0] == "v8_dyn_strips" for k in gc_strip)
+    assert l_strip.shape == (n_beads, 3)
+    assert np.array_equal(d_strip, d_full)
+    agree = float(np.mean(np.argmax(l_strip, axis=1) == np.argmax(l_full, axis=1)))
+    assert agree >= 0.99
+    assert u_strip[0].shape == u_full[0].shape
+    assert u_strip[1].shape == u_full[1].shape
+

@@ -918,6 +918,8 @@ class FileManagerVM(QObject):
     def _on_beads_generated(
         self, results: dict, reference_path, cycle_assignments: dict[int, FileItem]
     ):
+        if results is None:
+            return
         cycles = results.get("cycles", {})
         bboxs = results.get("bboxs", pd.Series())
         labeled_image = results.get("labeled_image", None)
